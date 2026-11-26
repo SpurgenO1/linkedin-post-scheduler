@@ -27,11 +27,15 @@ class FakeClient:
 
     def upload_image(self, owner_urn, path):
         self.upload_calls.append((owner_urn, Path(path)))
-        return self.image_urn
+        if len(self.upload_calls) == 1:
+            return self.image_urn
+        return f"{self.image_urn}-{len(self.upload_calls)}"
 
-    def create_post(self, author_urn, text, visibility, image_urn=None, alt_text=None):
-        self.create_calls.append(dict(author=author_urn, text=text, visibility=visibility,
-                                      image_urn=image_urn, alt_text=alt_text))
+    def create_post(self, author_urn, text, visibility, image_urn=None, alt_text=None, images=None):
+        images = images if images is not None else ([(image_urn, alt_text)] if image_urn else [])
+        self.create_calls.append(dict(author=author_urn, text=text, visibility=visibility, images=images,
+                                      image_urn=images[0][0] if images else None,
+                                      alt_text=images[0][1] if images else None))
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -227,6 +231,48 @@ class RunDueTests(unittest.TestCase):
         for call in client.create_calls:
             self.assertEqual((call["image_urn"], call["alt_text"]), ("urn:li:image:IMG", "a picture"))
         self.assertEqual(self.store.get_post(pid).status, "published")
+
+
+class MultiImageTests(RunDueTests):
+    """Several images: all uploaded in order, each once, then one post referencing them all."""
+
+    def images(self, n):
+        from linkedin_scheduler.storage import PostImage
+        result = []
+        for i in range(n):
+            path = self.tmp / f"pic{i}.png"
+            path.write_bytes(b"png")
+            result.append(PostImage(str(path), f"alt {i}"))
+        return result
+
+    def test_three_images_uploaded_in_order_and_posted_together(self):
+        pid = self.store.add_post("three", self.clock.now - timedelta(seconds=1), "PUBLIC", images=self.images(3))
+        client = FakeClient(["urn:li:share:9"])
+        self.run_once(client)
+
+        self.assertEqual([p.name for _, p in client.upload_calls], ["pic0.png", "pic1.png", "pic2.png"])
+        self.assertEqual(client.create_calls[0]["images"], [
+            ("urn:li:image:IMG", "alt 0"), ("urn:li:image:IMG-2", "alt 1"), ("urn:li:image:IMG-3", "alt 2")])
+        self.assertEqual(self.store.get_post(pid).status, "published")
+
+    def test_retry_reuses_every_uploaded_image(self):
+        pid = self.store.add_post("two", self.clock.now - timedelta(seconds=1), "PUBLIC", images=self.images(2))
+        client = FakeClient([APIError(503, "down"), "urn:li:share:10"])
+        self.run_once(client)
+        self.clock.now += timedelta(hours=1)
+        self.run_once(client)
+        self.assertEqual(len(client.upload_calls), 2)  # not 4
+        self.assertEqual(client.create_calls[0]["images"], client.create_calls[1]["images"])
+        self.assertEqual(self.store.get_post(pid).status, "published")
+
+    def test_missing_second_image_fails_before_any_upload(self):
+        imgs = self.images(2)
+        Path(imgs[1].path).unlink()
+        pid = self.store.add_post("x", self.clock.now - timedelta(seconds=1), "PUBLIC", images=imgs)
+        client = FakeClient([])
+        self.run_once(client)
+        self.assertEqual(client.upload_calls, [])
+        self.assertEqual(self.store.get_post(pid).status, "failed")
 
 
 class EndToEndWiringTests(unittest.TestCase):

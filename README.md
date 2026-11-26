@@ -96,8 +96,10 @@ python -m linkedin_scheduler web
 
 Your browser opens <http://127.0.0.1:8765>. On that page you can:
 - write the post (with a live 3000-character counter and preview)
-- add an image by browsing, dragging it in, or pressing **Ctrl+V** to paste a screenshot.
-  For a PDF certificate, press **Win+Shift+S**, select it, then paste.
+- add **up to 9 images** by browsing (select several at once), dragging them in, or pressing
+  **Ctrl+V** to paste a screenshot. For a PDF certificate, press **Win+Shift+S**, select it,
+  then paste. Reorder them by dragging or with the arrows (the first is the cover), and give
+  each one a description.
 - choose **Anyone** or **Connections only**
 - pick the date and time, or click Now / In 1 hour / Tomorrow 9:00 / Tomorrow 18:00
 - edit or cancel scheduled posts, retry failed ones, and delete published posts from LinkedIn
@@ -118,7 +120,8 @@ linkedin-scheduler add "See you at the meetup" --at "2026-11-27 09:30" `
     --image .\banner.png --alt "Meetup banner: Thursday 6pm, Room 4"
 linkedin-scheduler add "Just for my network" --at +1d --connections-only
 linkedin-scheduler add --file posts\cert.txt --at "2026-11-28 18:00" `
-    --image posts\cert.png --alt "Certificate of completion: Python for Everybody"
+    --image posts\cert.png --alt "Certificate of completion: Python for Everybody" `
+    --image posts\stage.jpg --alt "Receiving the certificate on stage"
 
 linkedin-scheduler list                  # everything
 linkedin-scheduler list --status failed
@@ -226,7 +229,7 @@ When a ticked post goes live, the app updates these files in the portfolio repo:
 |---|---|
 | `data/linkedin-updates.json` | the list of updates, newest first (`date`, `text`, `url`, `image`, `alt`) |
 | `data/linkedin-updates.js` | the same data as `window.LINKEDIN_UPDATES = {...}`; load it with a `<script>` tag |
-| `assets/updates/` | copies of the posts' images |
+| `assets/updates/` | copies of the posts' images (`<id>.png`, `<id>-2.jpg`, …); each entry lists them in order under `images` (`src`, `alt`), and `image`/`alt` repeat the first one |
 
 It then commits **only those paths** (other work in the repo is left alone) and pushes, which
 also pushes any other commits waiting on that branch. Your host (GitHub Pages, Netlify,
@@ -261,10 +264,15 @@ If a push fails (no internet, or GitHub has newer commits), the update stays com
 locally. The app retries every few minutes and shows the problem in the sidebar.
 
 ### Images
-`--image` accepts `.jpg`, `.jpeg`, `.png` and `.gif`. The file is checked when you `add`, but
-it's read at publish time, so don't move it. Upload is `initializeUpload`, then a `PUT` of the
-raw bytes, then the image URN goes in `content.media.id` with your `--alt` text. If post
-creation is retried, the already-uploaded image is reused.
+A post can have up to **9 images** (`.jpg`, `.jpeg`, `.png`, `.gif`, up to 10 MB each). On the
+command line, repeat `--image`, with one `--alt` per image in the same order. Files are checked
+when you `add` but read at publish time, so don't move them. Images added through the web page
+are copied into `uploads/`.
+
+Each image is uploaded with `initializeUpload`, then a `PUT` of the raw bytes. One image is
+sent as `content.media`. Two or more are sent as a single multi-image post
+(`content.multiImage.images[]`, each with its own `altText`; LinkedIn accepts 2–20). Uploaded
+image URNs are cached per image, so if post creation is retried, nothing is uploaded twice.
 
 ### API version
 Requests send `LinkedIn-Version: 202611` by default. LinkedIn retires old versions, typically

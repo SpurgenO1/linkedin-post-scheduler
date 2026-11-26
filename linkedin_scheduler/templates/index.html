@@ -162,26 +162,20 @@
             </div>
           </div>
 
-          <input id="image" type="file" accept="image/png,image/jpeg,image/gif" hidden>
-          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Add an image: browse, drop, or paste">
-            <div class="dz-empty">
+          <input id="image" type="file" accept="image/png,image/jpeg,image/gif" multiple hidden>
+          <div id="dropzone" class="dropzone">
+            <div class="dz-empty" tabindex="0" role="button" aria-label="Add images: browse, drop, or paste">
               <div class="dz-icon"><svg class="icon"><use href="#i-image"/></svg></div>
               <div>
-                <div><strong>Add an image</strong> <span class="muted">· drop, <u>browse</u>, or <kbd>Ctrl</kbd>+<kbd>V</kbd></span></div>
-                <div class="muted xs">PNG, JPG or GIF up to 10 MB. Certificate PDF? <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, select it, then paste here.</div>
+                <div><strong>Add images</strong> <span class="muted">· up to 9 · drop, <u>browse</u>, or <kbd>Ctrl</kbd>+<kbd>V</kbd></span></div>
+                <div class="muted xs">PNG, JPG or GIF up to 10 MB each. Select several at once. Certificate PDF? <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, select it, then paste here.</div>
               </div>
             </div>
-            <div class="dz-preview" hidden>
-              <img alt="Selected image">
-              <div class="dz-actions">
-                <button type="button" class="chip-btn" id="replace-image">Replace</button>
-                <button type="button" class="chip-btn danger" id="remove-image">Remove</button>
-              </div>
+            <div class="dz-head" id="dz-head" hidden>
+              <span class="dz-count" id="dz-count"></span>
+              <span class="muted xs">Drag a photo or use the arrows to reorder. The first one is the cover.</span>
             </div>
-          </div>
-          <div id="alt-wrap" class="field" hidden>
-            <label for="alt" class="label">Image description <span class="muted">· helps people using screen readers</span></label>
-            <input id="alt" type="text" maxlength="1000" placeholder="e.g. Certificate of completion for Python for Everybody, Coursera">
+            <div class="dz-grid" id="dz-grid" hidden></div>
           </div>
 
           <div class="split">
@@ -241,7 +235,7 @@
                   </div>
                 </header>
                 <div class="pv-text" id="pv-text"></div>
-                <img id="pv-image" alt="" hidden>
+                <div class="pv-gallery" id="pv-gallery" hidden></div>
                 <footer class="pv-actions"><span>👍 Like</span><span>💬 Comment</span><span>🔁 Repost</span><span>➤ Send</span></footer>
               </article>
             </div>

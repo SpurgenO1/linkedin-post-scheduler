@@ -10,9 +10,9 @@ from pathlib import Path
 
 from . import auth
 from .api import APIError, LinkedInClient, LinkedInError
-from .config import ALLOWED_IMAGE_SUFFIXES, MAX_ATTEMPTS, Config, ConfigError, load_config
+from .config import ALLOWED_IMAGE_SUFFIXES, MAX_ATTEMPTS, MAX_IMAGES, Config, ConfigError, load_config
 from .little_text import PostValidationError, linkedin_length, validate_post_text
-from .storage import STATUSES, Store
+from .storage import STATUSES, PostImage, Store
 from .timeutil import format_local, parse_when, utc_now
 from .worker import run_due, worker_loop
 
@@ -78,24 +78,30 @@ def cmd_add(args: argparse.Namespace, cfg: Config, store: Store) -> int:
     text = _post_text(args)
     validate_post_text(text)               # 3000-char limit enforced here, before queueing
     publish_at = parse_when(args.at)
-    if args.alt and not args.image:
-        raise UsageError("--alt only makes sense with --image")
-    image_path = str(_validate_image(args.image)) if args.image else None
+    image_args = args.image or []
+    alt_args = args.alt or []
+    if len(alt_args) > len(image_args):
+        raise UsageError("Give one --alt per --image (in the same order).")
+    if len(image_args) > MAX_IMAGES:
+        raise UsageError(f"At most {MAX_IMAGES} images per post.")
+    images = [PostImage(str(_validate_image(path)), alt_args[i] if i < len(alt_args) else None)
+              for i, path in enumerate(image_args)]
     visibility = "CONNECTIONS" if args.connections_only else "PUBLIC"
 
-    post_id = store.add_post(text, publish_at, visibility, image_path, args.alt)
+    post_id = store.add_post(text, publish_at, visibility, images=images)
+    names = ", ".join(Path(i.path).name for i in images)
     print(
         f"Queued post #{post_id} for {format_local(publish_at)} local "
         f"({visibility.lower()}, {linkedin_length(text)} chars"
-        f"{', with image ' + Path(image_path).name if image_path else ''})."
+        f"{f', images: {names}' if images else ''})."
     )
     # Echo exactly what was stored so mangled shell quoting is caught before it goes live.
     print("  ----- will be posted as -----")
     for line in text.split("\n"):
         print(f"  | {line}")
     print("  -----------------------------")
-    if image_path and not args.alt:
-        print("  Tip: add --alt \"...\" so screen-reader users get a description of the image.")
+    if images and any(not i.alt for i in images):
+        print("  Tip: add one --alt \"...\" per image so screen-reader users get a description.")
 
     rec = store.load_token()
     if rec is None:
@@ -119,7 +125,7 @@ def cmd_list(args: argparse.Namespace, cfg: Config, store: Store) -> int:
     print(f"{'ID':>4}  {'STATUS':<10} {'PUBLISH AT (local)':<18} {'VIS':<5} {'TRIES':<5} TEXT")
     for p in posts:
         vis = "PUB" if p.visibility == "PUBLIC" else "CONN"
-        img = "[img] " if p.image_path else ""
+        img = f"[{len(p.images)} img] " if len(p.images) > 1 else "[img] " if p.images else ""
         tries = f"{p.attempts}/{MAX_ATTEMPTS}"
         print(f"{p.id:>4}  {p.status:<10} {format_local(p.publish_at):<18} {vis:<5} "
               f"{tries:<5} {img}{_one_line(p.text, 50)}")
@@ -250,8 +256,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", metavar="PATH", help="read the post text from a UTF-8 .txt file instead")
     p.add_argument("--at", required=True, metavar="WHEN",
                    help="+2h / +30m / +1d2h30m, or local time 'YYYY-MM-DD HH:MM'")
-    p.add_argument("--image", metavar="PATH", help="attach a .jpg/.png/.gif")
-    p.add_argument("--alt", metavar="TEXT", help="alt text for the image")
+    p.add_argument("--image", metavar="PATH", action="append",
+                   help="attach a .jpg/.png/.gif; repeat for several images (up to 9)")
+    p.add_argument("--alt", metavar="TEXT", action="append",
+                   help="description for each image, in the same order as --image")
     p.add_argument("--connections-only", action="store_true", help="visible to connections only (default: public)")
     p.set_defaults(func=cmd_add)
 

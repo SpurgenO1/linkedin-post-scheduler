@@ -37,6 +37,7 @@ class Publisher(Protocol):
     def create_post(
         self, author_urn: str, text: str, visibility: str,
         image_urn: str | None = None, alt_text: str | None = None,
+        images: list[tuple[str, str | None]] | None = None,
     ) -> str: ...
 
 
@@ -63,14 +64,17 @@ def retry_delay(attempt: int, retry_after: int | None) -> timedelta:
 
 
 def _publish(client: Publisher, store: Store, post: Post, author_urn: str) -> str:
-    image_urn = post.image_urn
-    if post.image_path and not image_urn:
-        path = Path(post.image_path)
-        if not path.is_file():
-            raise LocalPostError(f"Image file not found: {path}")
-        image_urn = client.upload_image(author_urn, path)
-        store.set_image_urn(post.id, image_urn)  # a retry reuses it instead of re-uploading
-    return client.create_post(author_urn, post.text, post.visibility, image_urn, post.alt_text)
+    for image in post.images:  # fail before uploading anything if a file is gone
+        if not image.urn and not Path(image.path).is_file():
+            raise LocalPostError(f"Image file not found: {image.path}")
+    uploaded: list[tuple[str, str | None]] = []
+    for index, image in enumerate(post.images):
+        urn = image.urn
+        if not urn:
+            urn = client.upload_image(author_urn, image.path)
+            store.set_image_urn(post.id, urn, index)  # a retry reuses it instead of re-uploading
+        uploaded.append((urn, image.alt))
+    return client.create_post(author_urn, post.text, post.visibility, images=uploaded)
 
 
 def run_due(

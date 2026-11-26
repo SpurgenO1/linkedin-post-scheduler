@@ -25,9 +25,11 @@ from werkzeug.datastructures import FileStorage
 
 from . import auth, portfolio
 from .api import APIError, LinkedInClient, LinkedInError
-from .config import MAX_ATTEMPTS, MAX_POST_CHARS, Config, ConfigError
+from dataclasses import replace as dc_replace
+
+from .config import MAX_ATTEMPTS, MAX_IMAGES, MAX_POST_CHARS, Config, ConfigError
 from .little_text import linkedin_length, validate_post_text
-from .storage import Post, Snippet, Store
+from .storage import Post, PostImage, Snippet, Store
 from .timeutil import parse_when, utc_now
 from .worker import run_due
 
@@ -111,11 +113,20 @@ def post_json(p: Post) -> dict[str, Any]:
         "post_urn": p.post_urn,
         "post_url": f"https://www.linkedin.com/feed/update/{p.post_urn}/" if p.post_urn else None,
         "alt_text": p.alt_text,
-        "image_url": f"/api/posts/{p.id}/image?v={int(p.updated_at.timestamp())}" if p.image_path else None,
-        "image_missing": bool(p.image_path) and not Path(p.image_path).is_file(),
+        "image_url": f"/api/posts/{p.id}/images/0?v={int(p.updated_at.timestamp())}" if p.images else None,
+        "image_missing": bool(p.images) and not Path(p.images[0].path).is_file(),
+        "images": _images_json_for(f"/api/posts/{p.id}/images", p.images, p.updated_at),
         "portfolio": p.portfolio,
         "portfolio_error": p.portfolio_error,
     }
+
+
+def _images_json_for(base_url: str, images: tuple[PostImage, ...], updated_at: datetime) -> list[dict[str, Any]]:
+    version = int(updated_at.timestamp())
+    return [
+        {"url": f"{base_url}/{i}?v={version}", "alt": img.alt, "missing": not Path(img.path).is_file()}
+        for i, img in enumerate(images)
+    ]
 
 
 def snippet_json(s: Snippet) -> dict[str, Any]:
@@ -129,8 +140,9 @@ def snippet_json(s: Snippet) -> dict[str, Any]:
         "alt_text": s.alt_text,
         "created_at": _iso(s.created_at),
         "updated_at": _iso(s.updated_at),
-        "image_url": f"/api/drafts/{s.id}/image?v={int(s.updated_at.timestamp())}" if s.image_path else None,
-        "image_missing": bool(s.image_path) and not Path(s.image_path).is_file(),
+        "image_url": f"/api/drafts/{s.id}/images/0?v={int(s.updated_at.timestamp())}" if s.images else None,
+        "image_missing": bool(s.images) and not Path(s.images[0].path).is_file(),
+        "images": _images_json_for(f"/api/drafts/{s.id}/images", s.images, s.updated_at),
         "portfolio": s.portfolio,
     }
 
@@ -335,7 +347,7 @@ class LoginManager:
 
 def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Flask:
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 256 * 1024
+    app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGES * MAX_UPLOAD_BYTES + 1024 * 1024
     app.config["CSRF_TOKEN"] = csrf_token = secrets.token_urlsafe(32)
     uploads_dir = cfg.db_path.parent / "uploads"
     login_mgr = LoginManager(cfg, on_success=publisher.wake if publisher else None)
@@ -384,13 +396,88 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
 
     @app.errorhandler(413)
     def _too_large(_exc):
-        return jsonify(error="Upload is larger than 10 MB."), 413
+        return jsonify(error="Upload is too large (10 MB per image)."), 413
 
     def get_post_or_404(post_id: int) -> Post:
         post = store().get_post(post_id)
         if post is None:
             raise WebError(f"Post #{post_id} not found.", 404)
         return post
+
+    def read_slots() -> list[dict[str, Any]] | None:
+        raw = request.form.get("image_slots")
+        if raw is None:
+            return None
+        try:
+            slots = json.loads(raw)
+        except ValueError:
+            slots = None
+        if not isinstance(slots, list) or not all(isinstance(s, dict) for s in slots):
+            raise WebError("The image list was malformed. Reload the page and try again.")
+        if len(slots) > MAX_IMAGES:
+            raise WebError(f"At most {MAX_IMAGES} images per post.")
+        return slots
+
+    def slot_alt(slot: dict[str, Any]) -> str | None:
+        return str(slot.get("alt") or "").strip()[:1000] or None
+
+    def slot_index(slot: dict[str, Any], key: str, size: int) -> int:
+        try:
+            index = int(slot[key])
+        except (TypeError, ValueError):
+            index = -1
+        if not 0 <= index < size:
+            raise WebError("One of the images is no longer available. Reload the page and try again.")
+        return index
+
+    def collect_images(base: tuple[PostImage, ...]) -> tuple[list[PostImage], list[str]]:
+        """Final ordered images from the form, plus paths of files saved by this request.
+
+        New form: `image_slots` JSON, each {"keep": i, "alt": ...} (image i of `base`)
+        or {"new": i, "alt": ...} (file i of `image_files`). Old form: one `image`
+        file plus `alt_text` / `remove_image`.
+        """
+        saved: list[str] = []
+        try:
+            slots = read_slots()
+            if slots is None:
+                alt = request.form.get("alt_text", "").strip() or None
+                new = save_upload(request.files.get("image"), uploads_dir)
+                if new:
+                    saved.append(new)
+                    return [PostImage(new, alt)], saved
+                if request.form.get("remove_image") == "1" or not base:
+                    return [], saved
+                return [dc_replace(base[0], alt=alt), *base[1:]], saved
+            files = request.files.getlist("image_files")
+            images: list[PostImage] = []
+            for slot in slots:
+                if "keep" in slot:
+                    images.append(dc_replace(base[slot_index(slot, "keep", len(base))], alt=slot_alt(slot)))
+                elif "new" in slot:
+                    path = save_upload(files[slot_index(slot, "new", len(files))], uploads_dir)
+                    if path is None:
+                        raise WebError("An image file was empty.")
+                    saved.append(path)
+                    images.append(PostImage(path, slot_alt(slot)))
+                else:
+                    raise WebError("The image list was malformed. Reload the page and try again.")
+            return images, saved
+        except Exception:
+            for path in saved:
+                discard_upload(path, uploads_dir)
+            raise
+
+    def discard_unused(old: tuple[PostImage, ...] | list[PostImage], new: tuple[PostImage, ...] | list[PostImage]) -> None:
+        keep = {img.path for img in new}
+        for img in old:
+            if img.path not in keep:
+                discard_upload(img.path, uploads_dir)
+
+    def send_image(images: tuple[PostImage, ...], index: int):
+        if not 0 <= index < len(images) or not Path(images[index].path).is_file():
+            abort(404)
+        return send_file(images[index].path, max_age=0)
 
     def portfolio_flag(visibility: str) -> bool:
         if request.form.get("portfolio") != "1":
@@ -479,22 +566,20 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
 
     @app.post("/api/posts")
     def create_post():
-        text, publish_at, visibility, alt, show_on_portfolio = parse_form()
+        text, publish_at, visibility, _alt, show_on_portfolio = parse_form()
         draft_id = request.form.get("draft_id", "").strip()
         draft = store().get_snippet(int(draft_id), "draft") if draft_id.isdigit() else None
-        new_image = save_upload(request.files.get("image"), uploads_dir)
-        if new_image:
-            image_path = new_image
-        elif draft and draft.image_path and request.form.get("remove_image") != "1":
-            image_path = draft.image_path  # scheduling a draft keeps its image
-        else:
-            image_path = None
-        post_id = store().add_post(text, publish_at, visibility, image_path, alt if image_path else None,
-                                   portfolio=show_on_portfolio)
+        # Scheduling a draft can keep the draft's images ("keep" slots refer to them).
+        images, saved = collect_images(draft.images if draft else ())
+        try:
+            post_id = store().add_post(text, publish_at, visibility, images=images, portfolio=show_on_portfolio)
+        except Exception:
+            for path in saved:
+                discard_upload(path, uploads_dir)
+            raise
         if draft:
             store().delete_snippet(draft.id)
-            if draft.image_path and draft.image_path != image_path:
-                discard_upload(draft.image_path, uploads_dir)
+            discard_unused(draft.images, images)
         wake_publisher()
         return jsonify(post=post_json(store().get_post(post_id))), 201
 
@@ -503,23 +588,14 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         post = get_post_or_404(post_id)
         if post.status != "queued":
             raise WebError(f"This post is {post.status}; only scheduled posts can be edited.", 409)
-        text, publish_at, visibility, alt, show_on_portfolio = parse_form()
-        new_image = save_upload(request.files.get("image"), uploads_dir)
-        if new_image:
-            image_path, image_changed = new_image, True
-        elif request.form.get("remove_image") == "1":
-            image_path, image_changed = None, post.image_path is not None
-        else:
-            image_path, image_changed = post.image_path, False
-        updated = store().update_post(
-            post_id, text, publish_at, visibility, image_path, alt if image_path else None, image_changed,
-            portfolio=show_on_portfolio,
-        )
+        text, publish_at, visibility, _alt, show_on_portfolio = parse_form()
+        images, saved = collect_images(post.images)
+        updated = store().update_post(post_id, text, publish_at, visibility, images, portfolio=show_on_portfolio)
         if not updated:
-            discard_upload(new_image, uploads_dir)
+            for path in saved:
+                discard_upload(path, uploads_dir)
             raise WebError("This post just started publishing, so it can't be edited now.", 409)
-        if image_changed:
-            discard_upload(post.image_path, uploads_dir)
+        discard_unused(post.images, images)
         wake_publisher()
         return jsonify(post=post_json(store().get_post(post_id)))
 
@@ -543,7 +619,7 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         post = get_post_or_404(post_id)
         if not store().remove_post(post_id):
             raise WebError("Cancel the post before removing it.", 409)
-        discard_upload(post.image_path, uploads_dir)
+        discard_unused(post.images, ())
         return jsonify(ok=True)
 
     @app.post("/api/posts/<int:post_id>/delete-on-linkedin")
@@ -565,7 +641,7 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             except portfolio.PortfolioError as exc:
                 warning = f"Deleted from LinkedIn, but your portfolio wasn't updated: {exc}"
         store().remove_post(post_id)
-        discard_upload(post.image_path, uploads_dir)
+        discard_unused(post.images, ())
         return jsonify(ok=True, warning=warning)
 
     @app.post("/api/posts/<int:post_id>/portfolio")
@@ -589,11 +665,9 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         return jsonify(post=post_json(store().get_post(post_id)), warning=warning)
 
     @app.get("/api/posts/<int:post_id>/image")
-    def post_image(post_id: int):
-        post = get_post_or_404(post_id)
-        if not post.image_path or not Path(post.image_path).is_file():
-            abort(404)
-        return send_file(post.image_path, max_age=0)
+    @app.get("/api/posts/<int:post_id>/images/<int:index>")
+    def post_image(post_id: int, index: int = 0):
+        return send_image(get_post_or_404(post_id).images, index)
 
     # --- drafts ---
 
@@ -619,47 +693,38 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
 
     @app.post("/api/drafts")
     def create_draft():
-        text, visibility, alt, show_on_portfolio = parse_draft_form()
-        image_path = save_upload(request.files.get("image"), uploads_dir)
-        if not text and not image_path:
+        text, visibility, _alt, show_on_portfolio = parse_draft_form()
+        images, saved = collect_images(())
+        if not text and not images:
             raise WebError("Nothing to save yet. Write something or add an image.")
-        draft_id = store().add_snippet("draft", text, visibility=visibility, image_path=image_path,
-                                       alt_text=alt if image_path else None, portfolio=show_on_portfolio)
+        draft_id = store().add_snippet("draft", text, visibility=visibility, images=images,
+                                       portfolio=show_on_portfolio)
         return jsonify(draft=snippet_json(store().get_snippet(draft_id))), 201
 
     @app.put("/api/drafts/<int:draft_id>")
     def update_draft(draft_id: int):
         draft = get_snippet_or_404(draft_id, "draft")
-        text, visibility, alt, show_on_portfolio = parse_draft_form()
-        new_image = save_upload(request.files.get("image"), uploads_dir)
-        if new_image:
-            image_path, changed = new_image, True
-        elif request.form.get("remove_image") == "1":
-            image_path, changed = None, draft.image_path is not None
-        else:
-            image_path, changed = draft.image_path, False
-        if not text and not image_path:
-            discard_upload(new_image, uploads_dir)
+        text, visibility, _alt, show_on_portfolio = parse_draft_form()
+        images, saved = collect_images(draft.images)
+        if not text and not images:
+            for path in saved:
+                discard_upload(path, uploads_dir)
             raise WebError("Nothing to save. Write something or add an image.")
-        store().update_snippet(draft_id, text, visibility, image_path, alt if image_path else None,
-                               portfolio=show_on_portfolio)
-        if changed:
-            discard_upload(draft.image_path, uploads_dir)
+        store().update_snippet(draft_id, text, visibility, images, portfolio=show_on_portfolio)
+        discard_unused(draft.images, images)
         return jsonify(draft=snippet_json(store().get_snippet(draft_id)))
 
     @app.delete("/api/drafts/<int:draft_id>")
     def delete_draft(draft_id: int):
         draft = get_snippet_or_404(draft_id, "draft")
         store().delete_snippet(draft_id)
-        discard_upload(draft.image_path, uploads_dir)
+        discard_unused(draft.images, ())
         return jsonify(ok=True)
 
     @app.get("/api/drafts/<int:draft_id>/image")
-    def draft_image(draft_id: int):
-        draft = get_snippet_or_404(draft_id, "draft")
-        if not draft.image_path or not Path(draft.image_path).is_file():
-            abort(404)
-        return send_file(draft.image_path, max_age=0)
+    @app.get("/api/drafts/<int:draft_id>/images/<int:index>")
+    def draft_image(draft_id: int, index: int = 0):
+        return send_image(get_snippet_or_404(draft_id, "draft").images, index)
 
     # --- templates (text only) ---
 
@@ -702,7 +767,7 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             raise WebError("Portfolio isn't set up. Add PORTFOLIO_DIR to .env and restart the app.", 404)
         return cfg.portfolio_dir
 
-    def remember_preview(entry: dict[str, Any], image: tuple[bytes, str] | None) -> str:
+    def remember_preview(entry: dict[str, Any], images: list[tuple[bytes, str]]) -> str:
         token = secrets.token_urlsafe(12)
         now = utc_now()
         with previews_lock:
@@ -710,8 +775,22 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
                 del previews[old]
             while len(previews) >= 10:
                 del previews[min(previews, key=lambda t: previews[t]["created"])]
-            previews[token] = {"entry": entry, "image": image, "created": now}
+            previews[token] = {"entry": entry, "images": images, "created": now}
         return token
+
+    def preview_uploads() -> list[tuple[bytes, str, str | None]]:
+        """Images for a preview, kept in memory only: (bytes, extension, alt)."""
+        slots = read_slots()
+        if slots is None:
+            single = read_image_upload(request.files.get("image"))
+            return [(*single, request.form.get("alt_text", "").strip() or None)] if single else []
+        files = request.files.getlist("image_files")
+        result = []
+        for slot in slots:
+            upload = read_image_upload(files[slot_index(slot, "new", len(files))])
+            if upload:
+                result.append((*upload, slot_alt(slot)))
+        return result
 
     @app.post("/api/portfolio/preview")
     def create_site_preview():
@@ -726,15 +805,15 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             publish_at = parse_when(when) if when and when != "now" else utc_now()
         except ValueError:
             publish_at = utc_now()
-        image = read_image_upload(request.files.get("image"))
-        alt = request.form.get("alt_text", "").strip() or None
+        uploads = preview_uploads()
+        images = [{"src": f"{PREVIEW_IMAGE_PATH}/{n}", "alt": alt} for n, (_, _, alt) in enumerate(uploads)]
         entry = {
             "id": "preview", "urn": "preview", "url": "https://www.linkedin.com/feed/",
             "date": _iso(publish_at), "text": text,
-            "image": PREVIEW_IMAGE_PATH if image else None, "alt": alt if image else None,
-            "preview": "draft",
+            "image": images[0]["src"] if images else None, "alt": images[0]["alt"] if images else None,
+            "images": images, "preview": "draft",
         }
-        token = remember_preview(entry, image)
+        token = remember_preview(entry, [(data, ext) for data, ext, _ in uploads])
         return jsonify(token=token, path=f"/site/{token}/"), 201
 
     def site_updates_js(mode: str, preview: dict[str, Any] | None) -> Response:
@@ -745,11 +824,13 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         if mode == "scheduled":
             for p in store().list_posts():
                 if p.portfolio == "want" and p.status in ("queued", "publishing") and p.visibility == "PUBLIC":
+                    images = [{"src": f"__ps__/post/{p.id}/{n}", "alt": img.alt} for n, img in enumerate(p.images)]
                     entries.append({
                         "id": f"scheduled-{p.id}", "urn": f"scheduled-{p.id}",
                         "url": "https://www.linkedin.com/feed/", "date": _iso(p.publish_at), "text": p.text,
-                        "image": f"__ps__/post/{p.id}" if p.image_path else None,
-                        "alt": p.alt_text if p.image_path else None, "preview": "scheduled",
+                        "image": images[0]["src"] if images else None,
+                        "alt": images[0]["alt"] if images else None,
+                        "images": images, "preview": "scheduled",
                     })
         if preview:
             entries.append(dict(preview["entry"]))
@@ -783,17 +864,19 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             abort(404)  # never serve .git, .env and friends
         if subpath == "data/linkedin-updates.js":
             return site_updates_js(mode, preview)
-        if subpath == PREVIEW_IMAGE_PATH:
-            if not preview or not preview["image"]:
+        if subpath == PREVIEW_IMAGE_PATH or subpath.startswith(PREVIEW_IMAGE_PATH + "/"):
+            tail = subpath[len(PREVIEW_IMAGE_PATH):].strip("/") or "0"
+            images = preview["images"] if preview else []
+            if not tail.isdigit() or int(tail) >= len(images):
                 abort(404)
-            data, ext = preview["image"]
+            data, ext = images[int(tail)]
             return Response(data, mimetype=_IMAGE_MIME[ext], headers={"Cache-Control": "no-store"})
         if subpath.startswith("__ps__/post/"):
-            post_id = subpath.rsplit("/", 1)[-1]
-            post = store().get_post(int(post_id)) if post_id.isdigit() else None
-            if not post or not post.image_path or not Path(post.image_path).is_file():
+            parts = subpath[len("__ps__/post/"):].split("/")
+            if not all(part.isdigit() for part in parts) or len(parts) > 2:
                 abort(404)
-            return send_file(post.image_path, max_age=0)
+            post = store().get_post(int(parts[0]))
+            return send_image(post.images if post else (), int(parts[1]) if len(parts) == 2 else 0)
         if subpath == "index.html":
             return site_index(root)
         return send_from_directory(root, subpath, max_age=0)

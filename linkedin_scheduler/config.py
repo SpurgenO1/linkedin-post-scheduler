@@ -27,6 +27,7 @@ DEFAULT_DB_FILENAME = "scheduler.db"
 # --- Behavioural limits -----------------------------------------------------
 MAX_POST_CHARS = 3000
 MAX_ATTEMPTS = 5
+MAX_IMAGES = 9  # per post; LinkedIn accepts 2-20 as a multi-image post
 ALLOWED_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif")
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent

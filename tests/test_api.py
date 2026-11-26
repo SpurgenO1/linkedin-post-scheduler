@@ -36,6 +36,22 @@ class BuildPostBodyTests(unittest.TestCase):
         # altText is a plain string field, not little text: left unescaped.
         self.assertEqual(body["content"], {"media": {"id": "urn:li:image:C1", "altText": "A (cat)"}})
 
+    def test_two_or_more_images_use_multi_image(self):
+        body = build_post_body(AUTHOR, "pics", "PUBLIC",
+                               images=[("urn:li:image:A", "first"), ("urn:li:image:B", None), ("urn:li:image:C", "third")])
+        self.assertEqual(body["content"], {"multiImage": {"images": [
+            {"id": "urn:li:image:A", "altText": "first"},
+            {"id": "urn:li:image:B"},
+            {"id": "urn:li:image:C", "altText": "third"},
+        ]}})
+
+    def test_single_image_in_list_uses_media(self):
+        body = build_post_body(AUTHOR, "pic", "PUBLIC", images=[("urn:li:image:A", "only")])
+        self.assertEqual(body["content"], {"media": {"id": "urn:li:image:A", "altText": "only"}})
+
+    def test_empty_image_list_has_no_content(self):
+        self.assertNotIn("content", build_post_body(AUTHOR, "text", "PUBLIC", images=[]))
+
     def test_no_scheduling_field(self):
         body = build_post_body(AUTHOR, "x", "PUBLIC")
         self.assertFalse(any("schedul" in k.lower() for k in body))

@@ -148,6 +148,75 @@ class CreatePostTests(WebAppTestBase):
             self.assertEqual(s.list_posts(), [])
 
 
+class MultiImageWebTests(WebAppTestBase):
+    def create_multi(self, slots, files, **extra):
+        import json as _json
+        data = {"text": "pics", "when": local_in(2), "visibility": "PUBLIC",
+                "image_slots": _json.dumps(slots), **extra}
+        data["image_files"] = [(io.BytesIO(b), f"f{i}.png") for i, b in enumerate(files)]
+        return self.send("POST", "/api/posts", data)
+
+    def test_three_images_in_order_with_alts(self):
+        resp = self.create_multi([{"new": 0, "alt": "cert"}, {"new": 1, "alt": "stage"}, {"new": 2}],
+                                 [PNG, JPG, PNG])
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        post = resp.get_json()["post"]
+        self.assertEqual([i["alt"] for i in post["images"]], ["cert", "stage", None])
+        self.assertEqual(self.client.get(post["images"][1]["url"]).data, JPG)
+        self.assertEqual(len(list(self.uploads.iterdir())), 3)
+
+    def test_too_many_images_rejected(self):
+        resp = self.create_multi([{"new": i} for i in range(10)], [PNG] * 10)
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(list(self.uploads.glob("*")) if self.uploads.exists() else [], [])
+
+    def test_bad_file_rolls_back_saved_images(self):
+        resp = self.create_multi([{"new": 0}, {"new": 1}], [PNG, PDF])
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(list(self.uploads.iterdir()), [])  # the first, valid one was cleaned up too
+
+    def test_edit_reorders_keeps_removes_and_adds(self):
+        import json as _json
+        post = self.create_multi([{"new": 0, "alt": "a"}, {"new": 1, "alt": "b"}, {"new": 2, "alt": "c"}],
+                                 [PNG, JPG, PNG]).get_json()["post"]
+        with _Closing(self.store()) as s:
+            before = s.get_post(post["id"]).images
+            s.set_image_urn(post["id"], "urn:li:image:C", 2)
+        # new order: old #2 (keeps its upload), a brand-new image, old #0; old #1 dropped
+        data = {"text": "pics", "when": local_in(3), "visibility": "PUBLIC",
+                "image_slots": _json.dumps([{"keep": 2, "alt": "c!"}, {"new": 0, "alt": "new"}, {"keep": 0, "alt": "a"}]),
+                "image_files": [(io.BytesIO(JPG), "n.jpg")]}
+        resp = self.send("PUT", f"/api/posts/{post['id']}", data)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        with _Closing(self.store()) as s:
+            after = s.get_post(post["id"]).images
+        self.assertEqual([i.alt for i in after], ["c!", "new", "a"])
+        self.assertEqual((after[0].path, after[0].urn), (before[2].path, "urn:li:image:C"))
+        self.assertEqual(after[2].path, before[0].path)
+        self.assertFalse(Path(before[1].path).exists())  # dropped image file deleted
+        self.assertEqual(len(list(self.uploads.iterdir())), 3)
+
+    def test_draft_with_images_scheduled_keeps_them(self):
+        import json as _json
+        data = {"text": "draft", "visibility": "PUBLIC",
+                "image_slots": _json.dumps([{"new": 0, "alt": "x"}, {"new": 1, "alt": "y"}]),
+                "image_files": [(io.BytesIO(PNG), "a.png"), (io.BytesIO(JPG), "b.jpg")]}
+        draft = self.send("POST", "/api/drafts", data).get_json()["draft"]
+        self.assertEqual(len(draft["images"]), 2)
+        resp = self.send("POST", "/api/posts", {
+            "text": "draft", "when": local_in(1), "visibility": "PUBLIC", "draft_id": str(draft["id"]),
+            "image_slots": _json.dumps([{"keep": 1, "alt": "y"}, {"keep": 0, "alt": "x"}])})
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        self.assertEqual([i["alt"] for i in resp.get_json()["post"]["images"]], ["y", "x"])
+        self.assertEqual(len(list(self.uploads.iterdir())), 2)  # same files, now the post's
+
+    def test_remove_post_deletes_all_images(self):
+        post = self.create_multi([{"new": 0}, {"new": 1}], [PNG, JPG]).get_json()["post"]
+        self.send("POST", f"/api/posts/{post['id']}/cancel")
+        self.send("DELETE", f"/api/posts/{post['id']}")
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+
 class ManagePostTests(WebAppTestBase):
     def test_edit_replaces_image_and_deletes_old_upload(self):
         post = self.create("v1", image=(io.BytesIO(PNG), "a.png")).get_json()["post"]

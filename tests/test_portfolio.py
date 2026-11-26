@@ -85,6 +85,29 @@ class PortfolioSyncTests(unittest.TestCase):
         self.assertEqual(self.store.get_post(pid).portfolio, "added")
         self.assertEqual(self.remote_log()[0], f"tester <{NOREPLY}>|Portfolio: add 1 LinkedIn update")
 
+    def test_all_images_copied_in_order(self):
+        from linkedin_scheduler.storage import PostImage
+        paths = []
+        for i in range(3):
+            p = self.tmp / f"m{i}.png"
+            p.write_bytes(f"img{i}".encode())
+            paths.append(PostImage(str(p), f"alt {i}"))
+        pid = self.store.add_post("three pics", utc_now() - timedelta(minutes=1), "PUBLIC", images=paths, portfolio=True)
+        self.store.claim(pid)
+        self.store.mark_published(pid, 1, "urn:li:share:333")
+        portfolio.sync(self.cfg, self.store)
+
+        [entry] = self.entries()
+        self.assertEqual([i["src"] for i in entry["images"]],
+                         [f"{IMAGES_DIR}/333.png", f"{IMAGES_DIR}/333-2.png", f"{IMAGES_DIR}/333-3.png"])
+        self.assertEqual([i["alt"] for i in entry["images"]], ["alt 0", "alt 1", "alt 2"])
+        self.assertEqual(entry["image"], f"{IMAGES_DIR}/333.png")  # first image kept for older pages
+        self.assertEqual((self.site / IMAGES_DIR / "333-3.png").read_bytes(), b"img2")
+
+        self.store.set_portfolio(pid, "remove")
+        portfolio.sync(self.cfg, self.store)
+        self.assertEqual(sorted(p.name for p in (self.site / IMAGES_DIR).iterdir()), [".gitkeep"])
+
     def test_only_owned_paths_are_committed(self):
         (self.site / "index.html").write_text("<h1>work in progress</h1>\n", encoding="utf-8")
         git(self.site, "add", "index.html")  # the owner's own staged change

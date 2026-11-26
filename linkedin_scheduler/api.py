@@ -56,7 +56,12 @@ def build_post_body(
     visibility: str,
     image_urn: str | None = None,
     alt_text: str | None = None,
+    images: list[tuple[str, str | None]] | None = None,
 ) -> dict[str, Any]:
+    """`images` is [(image_urn, alt_text), ...]. One image is sent as content.media,
+    two or more as content.multiImage (LinkedIn allows 2-20)."""
+    if images is None:
+        images = [(image_urn, alt_text)] if image_urn else []
     body: dict[str, Any] = {
         "author": author_urn,
         "commentary": escape_little_text(text),
@@ -69,11 +74,16 @@ def build_post_body(
         "lifecycleState": "PUBLISHED",
         "isReshareDisabledByAuthor": False,
     }
-    if image_urn:
-        media: dict[str, str] = {"id": image_urn}
-        if alt_text:
-            media["altText"] = alt_text
-        body["content"] = {"media": media}
+    def entry(urn: str, alt: str | None) -> dict[str, str]:
+        item = {"id": urn}
+        if alt:
+            item["altText"] = alt
+        return item
+
+    if len(images) == 1:
+        body["content"] = {"media": entry(*images[0])}
+    elif len(images) > 1:
+        body["content"] = {"multiImage": {"images": [entry(urn, alt) for urn, alt in images]}}
     return body
 
 
@@ -147,6 +157,7 @@ class LinkedInClient:
         visibility: str,
         image_urn: str | None = None,
         alt_text: str | None = None,
+        images: list[tuple[str, str | None]] | None = None,
     ) -> str:
         """POST /rest/posts. Returns the post URN from the x-restli-id header.
 
@@ -157,7 +168,7 @@ class LinkedInClient:
             "POST",
             POSTS_URL,
             headers=self._rest_headers(),
-            json=build_post_body(author_urn, text, visibility, image_urn, alt_text),
+            json=build_post_body(author_urn, text, visibility, image_urn, alt_text, images=images),
         )
         post_urn = resp.headers.get("x-restli-id")
         if post_urn is None or not post_urn.strip():

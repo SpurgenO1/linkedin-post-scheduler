@@ -14,14 +14,46 @@ the same time can't both publish the same post.
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 from .timeutil import from_db, to_db, utc_now
 
 STATUSES = ("queued", "publishing", "published", "failed", "cancelled")
+
+
+@dataclass(frozen=True)
+class PostImage:
+    """One attached image. `urn` caches LinkedIn's image id after upload so retries reuse it."""
+    path: str
+    alt: str | None = None
+    urn: str | None = None
+
+
+def _images_json(images: Sequence[PostImage]) -> str | None:
+    if not images:
+        return None
+    return json.dumps([{"path": i.path, "alt": i.alt, "urn": i.urn} for i in images], ensure_ascii=False)
+
+
+def _images_from_row(row: sqlite3.Row) -> tuple[PostImage, ...]:
+    """Ordered images; rows written before multi-image support fall back to the single columns."""
+    raw = row["images"] if "images" in row.keys() else None
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = []
+        return tuple(PostImage(d["path"], d.get("alt"), d.get("urn"))
+                     for d in data if isinstance(d, dict) and d.get("path"))
+    if row["image_path"]:
+        urn = row["image_urn"] if "image_urn" in row.keys() else None
+        return (PostImage(row["image_path"], row["alt_text"], urn),)
+    return ()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -90,17 +122,22 @@ class Post:
     # Portfolio mirroring: None (off) | 'want' (add once published) | 'added' | 'remove'
     portfolio: str | None = None
     portfolio_error: str | None = None
+    # All attached images in order. image_path/alt_text/image_urn mirror the first one.
+    images: tuple[PostImage, ...] = ()
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Post":
+        images = _images_from_row(row)
+        first = images[0] if images else None
         return cls(
             id=row["id"],
             text=row["text"],
             publish_at=from_db(row["publish_at"]),
             visibility=row["visibility"],
-            image_path=row["image_path"],
-            alt_text=row["alt_text"],
-            image_urn=row["image_urn"],
+            image_path=first.path if first else None,
+            alt_text=first.alt if first else None,
+            image_urn=first.urn if first else None,
+            images=images,
             status=row["status"],
             attempts=row["attempts"],
             next_attempt_at=from_db(row["next_attempt_at"]),
@@ -126,14 +163,18 @@ class Snippet:
     created_at: datetime
     updated_at: datetime
     portfolio: bool = False
+    images: tuple[PostImage, ...] = ()
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Snippet":
+        images = _images_from_row(row)
+        first = images[0] if images else None
         return cls(
             id=row["id"], kind=row["kind"], title=row["title"], text=row["text"],
-            visibility=row["visibility"], image_path=row["image_path"], alt_text=row["alt_text"],
+            visibility=row["visibility"],
+            image_path=first.path if first else None, alt_text=first.alt if first else None,
             created_at=from_db(row["created_at"]), updated_at=from_db(row["updated_at"]),
-            portfolio=bool(row["portfolio"]),
+            portfolio=bool(row["portfolio"]), images=images,
         )
 
 
@@ -162,8 +203,8 @@ class Store:
     def _migrate(self) -> None:
         """Add columns introduced after the first release to existing databases."""
         wanted = {
-            "posts": [("portfolio", "TEXT"), ("portfolio_error", "TEXT")],
-            "snippets": [("portfolio", "INTEGER NOT NULL DEFAULT 0")],
+            "posts": [("portfolio", "TEXT"), ("portfolio_error", "TEXT"), ("images", "TEXT")],
+            "snippets": [("portfolio", "INTEGER NOT NULL DEFAULT 0"), ("images", "TEXT")],
         }
         for table, cols in wanted.items():
             have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -189,16 +230,29 @@ class Store:
         image_path: str | None = None,
         alt_text: str | None = None,
         portfolio: bool = False,
+        images: Sequence[PostImage] | None = None,
     ) -> int:
+        if images is None:
+            images = (PostImage(image_path, alt_text),) if image_path else ()
+        first = images[0] if images else None
         now = to_db(utc_now())
         cur = self.conn.execute(
-            """INSERT INTO posts (text, publish_at, visibility, image_path, alt_text,
+            """INSERT INTO posts (text, publish_at, visibility, image_path, alt_text, images,
                                   status, created_at, updated_at, portfolio)
-               VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
-            (text, to_db(publish_at), visibility, image_path, alt_text, now, now,
-             "want" if portfolio else None),
+               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
+            (text, to_db(publish_at), visibility, first.path if first else None, first.alt if first else None,
+             _images_json(images), now, now, "want" if portfolio else None),
         )
         return int(cur.lastrowid)
+
+    def set_images(self, post_id: int, images: Sequence[PostImage]) -> None:
+        first = images[0] if images else None
+        self.conn.execute(
+            """UPDATE posts SET images = ?, image_path = ?, alt_text = ?, image_urn = ?, updated_at = ?
+               WHERE id = ?""",
+            (_images_json(images), first.path if first else None, first.alt if first else None,
+             first.urn if first else None, to_db(utc_now()), post_id),
+        )
 
     def set_portfolio(self, post_id: int, state: str | None, error: str | None = None) -> None:
         self.conn.execute(
@@ -255,11 +309,14 @@ class Store:
             (to_db(utc_now()), post_id),
         )
 
-    def set_image_urn(self, post_id: int, image_urn: str) -> None:
-        self.conn.execute(
-            "UPDATE posts SET image_urn = ?, updated_at = ? WHERE id = ?",
-            (image_urn, to_db(utc_now()), post_id),
-        )
+    def set_image_urn(self, post_id: int, image_urn: str, index: int = 0) -> None:
+        """Cache the LinkedIn URN of one uploaded image so a retry doesn't upload it again."""
+        post = self.get_post(post_id)
+        if post is None or index >= len(post.images):
+            return
+        images = list(post.images)
+        images[index] = replace(images[index], urn=image_urn)
+        self.set_images(post_id, images)
 
     def mark_published(self, post_id: int, attempts: int, post_urn: str) -> None:
         now = to_db(utc_now())
@@ -292,21 +349,21 @@ class Store:
         text: str,
         publish_at: datetime,
         visibility: str,
-        image_path: str | None,
-        alt_text: str | None,
-        image_changed: bool,
+        images: Sequence[PostImage],
         portfolio: bool = False,
     ) -> bool:
-        """Edit a queued post. An edited post starts fresh (attempts reset). False if it
-        is no longer queued, e.g. the publisher claimed it a moment ago."""
+        """Edit a queued post. An edited post starts fresh (attempts reset); kept images keep
+        their cached upload. False if it is no longer queued (the publisher just claimed it)."""
+        first = images[0] if images else None
         cur = self.conn.execute(
-            """UPDATE posts SET text = ?, publish_at = ?, visibility = ?, image_path = ?, alt_text = ?,
-                                image_urn = CASE WHEN ? THEN NULL ELSE image_urn END,
+            """UPDATE posts SET text = ?, publish_at = ?, visibility = ?, images = ?,
+                                image_path = ?, alt_text = ?, image_urn = ?,
                                 portfolio = ?, portfolio_error = NULL,
                                 attempts = 0, next_attempt_at = NULL, last_error = NULL, updated_at = ?
                WHERE id = ? AND status = 'queued'""",
-            (text, to_db(publish_at), visibility, image_path, alt_text,
-             1 if image_changed else 0, "want" if portfolio else None, to_db(utc_now()), post_id),
+            (text, to_db(publish_at), visibility, _images_json(images),
+             first.path if first else None, first.alt if first else None, first.urn if first else None,
+             "want" if portfolio else None, to_db(utc_now()), post_id),
         )
         return cur.rowcount == 1
 
@@ -372,13 +429,18 @@ class Store:
         image_path: str | None = None,
         alt_text: str | None = None,
         portfolio: bool = False,
+        images: Sequence[PostImage] | None = None,
     ) -> int:
+        if images is None:
+            images = (PostImage(image_path, alt_text),) if image_path else ()
+        first = images[0] if images else None
         now = to_db(utc_now())
         cur = self.conn.execute(
-            """INSERT INTO snippets (kind, title, text, visibility, image_path, alt_text, created_at, updated_at,
-                                     portfolio)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (kind, title, text, visibility, image_path, alt_text, now, now, 1 if portfolio else 0),
+            """INSERT INTO snippets (kind, title, text, visibility, image_path, alt_text, images,
+                                     created_at, updated_at, portfolio)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (kind, title, text, visibility, first.path if first else None, first.alt if first else None,
+             _images_json(images), now, now, 1 if portfolio else 0),
         )
         return int(cur.lastrowid)
 
@@ -387,16 +449,17 @@ class Store:
         snippet_id: int,
         text: str,
         visibility: str,
-        image_path: str | None,
-        alt_text: str | None,
+        images: Sequence[PostImage] = (),
         title: str | None = None,
         portfolio: bool = False,
     ) -> bool:
+        first = images[0] if images else None
         cur = self.conn.execute(
-            """UPDATE snippets SET text = ?, visibility = ?, image_path = ?, alt_text = ?,
+            """UPDATE snippets SET text = ?, visibility = ?, image_path = ?, alt_text = ?, images = ?,
                                    title = COALESCE(?, title), portfolio = ?, updated_at = ?
                WHERE id = ?""",
-            (text, visibility, image_path, alt_text, title, 1 if portfolio else 0, to_db(utc_now()), snippet_id),
+            (text, visibility, first.path if first else None, first.alt if first else None, _images_json(images),
+             title, 1 if portfolio else 0, to_db(utc_now()), snippet_id),
         )
         return cur.rowcount == 1
 

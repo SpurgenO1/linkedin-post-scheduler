@@ -8,6 +8,7 @@
   const CSRF = document.querySelector('meta[name="csrf-token"]').content;
   const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif'];
   const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  const MAX_IMAGES = 9;
   const AUTOSAVE_KEY = 'ps-autosave-v1';
   const RING_C = 2 * Math.PI * 11;
   const PLACEHOLDER_RE = /\[[^\]\n]{1,80}\]/;
@@ -62,9 +63,9 @@
     discardBtn: $('#discard-btn'), text: $('#text'), counter: $('#counter'), ringFg: $('#ring-fg'),
     ringWrap: $('.ring-wrap'), editorHint: $('#editor-hint'),
     emojiBtn: $('#emoji-btn'), emojiPop: $('#emoji-pop'), tplJump: $('#tpl-jump'), saveTplBtn: $('#save-tpl-btn'),
-    file: $('#image'), dropzone: $('#dropzone'), dzEmpty: $('.dz-empty'), dzPreview: $('.dz-preview'),
-    dzImg: $('.dz-preview img'), replaceImage: $('#replace-image'), removeImage: $('#remove-image'),
-    altWrap: $('#alt-wrap'), alt: $('#alt'), when: $('#when'), chips: $$('.chip[data-when]'),
+    file: $('#image'), dropzone: $('#dropzone'), dzEmpty: $('.dz-empty'), dzHead: $('#dz-head'),
+    dzCount: $('#dz-count'), dzGrid: $('#dz-grid'), pvGallery: $('#pv-gallery'),
+    when: $('#when'), chips: $$('.chip[data-when]'),
     portfolioRow: $('#portfolio-row'), portfolioCheck: $('#portfolio-check'), portfolioHint: $('#portfolio-hint'),
     portfolioCard: $('#portfolio-card'), navPortfolio: $('#nav-portfolio'), sitePreviewBtn: $('#site-preview-btn'),
     siteIframe: $('#site-iframe'), siteFrame: $('#site-frame'), siteNote: $('#site-note'), siteUrl: $('#site-url'),
@@ -72,7 +73,7 @@
     whenSummary: $('#when-summary'), saveDraftBtn: $('#save-draft-btn'), submitBtn: $('#submit-btn'),
     submitLabel: $('#submit-label'),
     preview: $('#preview'), pvAvatar: $('#pv-avatar'), pvName: $('#pv-name'), pvMeta: $('#pv-meta'),
-    pvText: $('#pv-text'), pvImage: $('#pv-image'), upcomingList: $('#upcoming-list'),
+    pvText: $('#pv-text'), upcomingList: $('#upcoming-list'),
     calTitle: $('#cal-title'), calWeekdays: $('#cal-weekdays'), calGrid: $('#cal-grid'),
     tabs: $$('.tab'), search: $('#search'), postsList: $('#posts-list'),
     draftsGrid: $('#drafts-grid'), builtinTemplates: $('#builtin-templates'), userTemplates: $('#user-templates'),
@@ -88,7 +89,9 @@
     postsKey: '', filter: 'scheduled', search: '',
     calMonth: startOfMonth(new Date()),
     mode: 'new', editingId: null,
-    imageFile: null, imageUrl: null, imageRemoved: false, objectUrl: null,
+    // Attached images in order (first = cover). Each item is either a new local file
+    // {kind:'new', file, url} or an image already on the server {kind:'keep', index, url}.
+    images: [], dragImage: null, galleryKey: '',
     whenNow: false, device: 'desktop', expanded: false,
     drawerId: null, loginWatch: null,
     site: { mode: 'live', device: 'desktop', draftPath: null, info: null, loaded: null },
@@ -441,11 +444,7 @@
     return cut;
   }
 
-  function currentImageSrc() {
-    if (state.imageFile) return state.objectUrl;
-    if (state.imageUrl && !state.imageRemoved) return state.imageUrl;
-    return null;
-  }
+  const hasImages = () => state.images.length > 0;
 
   function whenDate() {
     if (state.whenNow) return new Date();
@@ -491,10 +490,25 @@
           h('button', { type: 'button', class: 'pv-more', onclick: () => { state.expanded = true; updatePreview(); } }, 'more'));
       }
     }
-    const src = currentImageSrc();
-    els.pvImage.hidden = !src;
-    if (src) { els.pvImage.src = src; els.pvImage.alt = els.alt.value; } else els.pvImage.removeAttribute('src');
+    renderPreviewGallery();
     updateWhenSummary();
+  }
+
+  // LinkedIn-style arrangement: 1 full, 2 side by side, 3 = big + two, 4 = grid, 5+ = 2 + 3 with "+N".
+  function renderPreviewGallery() {
+    const imgs = state.images;
+    const key = imgs.map((it) => `${it.id}:${it.alt}`).join('|');
+    if (key === state.galleryKey) return;
+    state.galleryKey = key;
+    els.pvGallery.hidden = !imgs.length;
+    if (!imgs.length) { els.pvGallery.replaceChildren(); return; }
+    const shown = imgs.slice(0, 5);
+    const extra = imgs.length - shown.length;
+    els.pvGallery.dataset.count = String(shown.length);
+    els.pvGallery.replaceChildren(...shown.map((it, i) => h('div', {
+      class: `pv-tile${i === shown.length - 1 && extra > 0 ? ' pv-more' : ''}`,
+      'data-more': i === shown.length - 1 && extra > 0 ? `+${extra}` : null,
+    }, h('img', { src: it.url, alt: it.alt || '' }))));
   }
 
   function updateModeUI() {
@@ -506,14 +520,14 @@
     els.submitBtn.replaceChildren(icon(state.whenNow && state.mode !== 'edit-post' ? 'zap' : state.mode === 'edit-post' ? 'check' : 'send'), els.submitLabel);
     els.saveDraftBtn.hidden = state.mode === 'edit-post';
     els.saveDraftBtn.replaceChildren(icon('save'), state.mode === 'edit-draft' ? 'Update draft' : 'Save draft');
-    els.discardBtn.hidden = state.mode === 'new' && !els.text.value.trim() && !currentImageSrc();
+    els.discardBtn.hidden = state.mode === 'new' && !els.text.value.trim() && !hasImages();
     els.discardBtn.textContent = { new: 'Clear', 'edit-post': 'Cancel editing', 'edit-draft': 'Close draft' }[state.mode];
     $$('.post-row').forEach((r) => r.classList.toggle('editing', state.mode === 'edit-post' && Number(r.dataset.id) === state.editingId));
   }
 
   const autosave = debounce(() => {
     if (state.mode !== 'new') { els.autosave.textContent = ''; return; }
-    const data = { text: els.text.value, visibility: visibility(), when: els.when.value, whenNow: state.whenNow, alt: els.alt.value, portfolio: els.portfolioCheck.checked };
+    const data = { text: els.text.value, visibility: visibility(), when: els.when.value, whenNow: state.whenNow, portfolio: els.portfolioCheck.checked };
     try {
       if (data.text.trim()) localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(data));
       else localStorage.removeItem(AUTOSAVE_KEY);
@@ -531,36 +545,83 @@
     autosave();
   }
 
-  // ---- images ----
-  function showImage() {
-    const src = currentImageSrc();
-    els.dzEmpty.hidden = !!src;
-    els.dzPreview.hidden = !src;
-    els.altWrap.hidden = !src;
-    if (src) els.dzImg.src = src; else els.dzImg.removeAttribute('src');
+  // ---- images (up to MAX_IMAGES, in order; the first is the cover) ----
+  let imageSeq = 0;
+  const newImageItem = (file, alt = '') => ({ id: ++imageSeq, kind: 'new', file, url: URL.createObjectURL(file), alt });
+  const keepImageItem = (img, index) => ({ id: ++imageSeq, kind: 'keep', index, url: img.url, alt: img.alt || '' });
+  const releaseImages = (items) => items.forEach((it) => { if (it.kind === 'new') URL.revokeObjectURL(it.url); });
+
+  // Server image list -> 'keep' items (indices refer to the server's order; missing files are dropped).
+  function keepItemsFrom(images) {
+    const items = (images || []).map((img, i) => ({ img, i })).filter((x) => !x.img.missing).map((x) => keepImageItem(x.img, x.i));
+    if (items.length < (images || []).length) toast('Some image files were missing on disk and were left out.', 'error');
+    return items;
+  }
+
+  function setImages(items) {
+    releaseImages(state.images.filter((it) => !items.includes(it)));
+    state.images = items;
+    renderImages();
+  }
+
+  function addImageFiles(files, { quiet = false } = {}) {
+    let added = 0;
+    let rejected = 0;
+    for (const file of files) {
+      if (state.images.length >= MAX_IMAGES) { toast(`A post can have up to ${MAX_IMAGES} images.`, 'error'); break; }
+      if (!IMAGE_TYPES.includes(file.type) || file.size > MAX_IMAGE_BYTES) { rejected += 1; continue; }
+      state.images.push(newImageItem(file));
+      added += 1;
+    }
+    if (rejected) toast(`${plural(rejected, 'file')} skipped: use PNG, JPG or GIF up to 10 MB. For a PDF certificate: Win+Shift+S, select it, then Ctrl+V here.`, 'error');
+    if (added) {
+      renderImages();
+      if (!quiet) toast(`${plural(added, 'image')} added (${state.images.length} of ${MAX_IMAGES}).`);
+    }
+    return added;
+  }
+
+  function removeImageItem(id) {
+    const item = state.images.find((it) => it.id === id);
+    if (!item) return;
+    releaseImages([item]);
+    state.images = state.images.filter((it) => it.id !== id);
+    renderImages();
+  }
+
+  function moveImageTo(id, target) {
+    const from = state.images.findIndex((it) => it.id === id);
+    if (from < 0 || target < 0 || target >= state.images.length || from === target) { renderImages(); return; }
+    const [item] = state.images.splice(from, 1);
+    state.images.splice(target, 0, item);
+    renderImages();
+  }
+
+  function renderImages() {
+    const n = state.images.length;
+    els.dzEmpty.hidden = n > 0;
+    els.dzHead.hidden = n === 0;
+    els.dzGrid.hidden = n === 0;
+    els.dzCount.textContent = n > 1 ? `${n} images · posted together as one multi-image post` : '1 image';
+    const tiles = state.images.map((it, i) => h('figure', { class: 'dz-thumb', 'data-id': it.id },
+      h('img', { src: it.url, alt: it.alt || `Image ${i + 1}`, title: 'Drag to reorder' }),
+      h('span', { class: `dz-num${i === 0 && n > 1 ? ' cover' : ''}` }, String(i + 1)),
+      h('div', { class: 'dz-tools' },
+        i > 0 ? h('button', { type: 'button', class: 'dz-tool', title: 'Move earlier', 'aria-label': `Move image ${i + 1} earlier`, onclick: () => moveImageTo(it.id, i - 1) }, icon('left')) : null,
+        i < n - 1 ? h('button', { type: 'button', class: 'dz-tool', title: 'Move later', 'aria-label': `Move image ${i + 1} later`, onclick: () => moveImageTo(it.id, i + 1) }, icon('right')) : null,
+        h('button', { type: 'button', class: 'dz-tool danger', title: 'Remove', 'aria-label': `Remove image ${i + 1}`, onclick: () => removeImageItem(it.id) }, icon('x'))),
+      h('input', {
+        class: 'dz-alt', type: 'text', maxlength: '1000', value: it.alt,
+        placeholder: `Describe image ${i + 1}`, 'aria-label': `Description of image ${i + 1}`,
+        oninput: (e) => { it.alt = e.target.value; state.galleryKey = ''; renderPreviewGallery(); },
+      })));
+    if (n < MAX_IMAGES) {
+      tiles.push(h('button', { type: 'button', class: 'dz-add', onclick: () => els.file.click() },
+        icon('plus'), n ? 'Add more' : 'Add images', h('span', { class: 'muted xs' }, `${MAX_IMAGES - n} left`)));
+    }
+    els.dzGrid.replaceChildren(...tiles);
     updatePreview();
     updateModeUI();
-  }
-
-  function setImage(file) {
-    if (!IMAGE_TYPES.includes(file.type)) {
-      toast('Use a PNG, JPG or GIF. For a PDF certificate: Win+Shift+S, select it, then Ctrl+V here.', 'error');
-      return;
-    }
-    if (file.size > MAX_IMAGE_BYTES) { toast('That image is larger than 10 MB.', 'error'); return; }
-    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
-    state.imageFile = file;
-    state.objectUrl = URL.createObjectURL(file);
-    showImage();
-  }
-
-  function clearImage() {
-    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
-    state.objectUrl = null;
-    if (!state.imageFile && state.imageUrl) state.imageRemoved = true;
-    state.imageFile = null;
-    els.file.value = '';
-    showImage();
   }
 
   async function imageUrlToFile(url, name = 'image') {
@@ -571,23 +632,64 @@
     return new File([blob], `${name}.${ext}`, { type: blob.type });
   }
 
-  els.dropzone.addEventListener('click', (e) => { if (!e.target.closest('.dz-actions')) els.file.click(); });
-  els.dropzone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); els.file.click(); } });
-  ['dragenter', 'dragover'].forEach((t) => els.dropzone.addEventListener(t, (e) => { e.preventDefault(); els.dropzone.classList.add('drag'); }));
-  ['dragleave', 'drop'].forEach((t) => els.dropzone.addEventListener(t, (e) => { e.preventDefault(); els.dropzone.classList.remove('drag'); }));
-  els.dropzone.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) setImage(f); });
-  els.file.addEventListener('change', () => { if (els.file.files[0]) setImage(els.file.files[0]); });
-  els.replaceImage.addEventListener('click', (e) => { e.stopPropagation(); els.file.click(); });
-  els.removeImage.addEventListener('click', (e) => { e.stopPropagation(); clearImage(); });
+  els.dzEmpty.addEventListener('click', () => els.file.click());
+  els.dzEmpty.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); els.file.click(); } });
+  els.file.addEventListener('change', () => { addImageFiles([...els.file.files]); els.file.value = ''; });
+
+  // Dropping files from the computer onto the box adds them…
+  const isFileDrag = (e) => state.dragImage == null && [...(e.dataTransfer ? e.dataTransfer.types : [])].includes('Files');
+  ['dragenter', 'dragover'].forEach((t) => els.dropzone.addEventListener(t, (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    els.dropzone.classList.add('drag');
+  }));
+  els.dropzone.addEventListener('dragleave', (e) => { if (!els.dropzone.contains(e.relatedTarget)) els.dropzone.classList.remove('drag'); });
+  els.dropzone.addEventListener('drop', (e) => {
+    els.dropzone.classList.remove('drag');
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    addImageFiles([...e.dataTransfer.files]);
+  });
+  // …while dragging a thumbnail onto another one reorders them.
+  els.dzGrid.addEventListener('dragstart', (e) => {
+    const tile = e.target.closest('.dz-thumb');
+    if (!tile || e.target.tagName !== 'IMG') return;
+    state.dragImage = Number(tile.dataset.id);
+    tile.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  els.dzGrid.addEventListener('dragover', (e) => {
+    if (state.dragImage == null) return;
+    e.preventDefault();
+    const over = e.target.closest('.dz-thumb');
+    $$('.dz-thumb', els.dzGrid).forEach((t) => t.classList.toggle('drop-target', t === over && Number(t.dataset.id) !== state.dragImage));
+  });
+  els.dzGrid.addEventListener('drop', (e) => {
+    if (state.dragImage == null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const over = e.target.closest('.dz-thumb');
+    const id = state.dragImage;
+    state.dragImage = null;
+    moveImageTo(id, over ? state.images.findIndex((it) => it.id === Number(over.dataset.id)) : state.images.length - 1);
+  });
+  els.dzGrid.addEventListener('dragend', () => {
+    state.dragImage = null;
+    $$('.dz-thumb', els.dzGrid).forEach((t) => t.classList.remove('dragging', 'drop-target'));
+  });
+
   document.addEventListener('paste', (e) => {
     if (state.view !== 'compose' || !els.modal.hidden) return;
-    const item = [...(e.clipboardData ? e.clipboardData.items : [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
-    if (!item) return;
+    const files = [...(e.clipboardData ? e.clipboardData.items : [])]
+      .filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
+      .map((i) => {
+        const blob = i.getAsFile();
+        const ext = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/gif' ? 'gif' : 'png';
+        return new File([blob], `pasted-${Date.now()}.${ext}`, { type: blob.type });
+      });
+    if (!files.length) return;
     e.preventDefault();
-    const blob = item.getAsFile();
-    const ext = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/gif' ? 'gif' : 'png';
-    setImage(new File([blob], `pasted.${ext}`, { type: blob.type }));
-    toast('Image pasted.');
+    addImageFiles(files);
   });
 
   // ---- time ----
@@ -628,37 +730,27 @@
   els.portfolioCheck.addEventListener('change', () => { updateWhenSummary(); autosave(); });
   $$('input[name="device"]').forEach((r) => r.addEventListener('change', () => { state.device = r.value; state.expanded = false; updatePreview(); }));
   els.text.addEventListener('input', onTextChanged);
-  els.alt.addEventListener('input', () => { updatePreview(); autosave(); });
 
   // ---- modes ----
   function resetComposer() {
     state.mode = 'new';
     state.editingId = null;
-    state.imageUrl = null;
-    state.imageRemoved = false;
-    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
-    state.objectUrl = null;
-    state.imageFile = null;
     els.file.value = '';
     els.text.value = '';
-    els.alt.value = '';
     els.portfolioCheck.checked = false;
     $('input[name="visibility"][value="PUBLIC"]').checked = true;
     setWhen('tomorrow-9');
-    showImage();
+    setImages([]);
     updateCounter();
     updateModeUI();
   }
 
-  function loadIntoComposer({ text = '', vis = 'PUBLIC', alt = '', imageUrl = null, when = null, portfolio = false }) {
+  function loadIntoComposer({ text = '', vis = 'PUBLIC', images = [], when = null, portfolio = false }) {
     els.text.value = text;
     $(`input[name="visibility"][value="${vis}"]`).checked = true;
     els.portfolioCheck.checked = !!portfolio;
-    els.alt.value = alt || '';
-    state.imageUrl = imageUrl;
-    state.imageRemoved = false;
     if (when) setWhenDate(when); else setWhen('tomorrow-9');
-    showImage();
+    setImages(images);
     onTextChanged();
   }
 
@@ -668,8 +760,7 @@
     state.editingId = post.id;
     const at = new Date(post.publish_at);
     loadIntoComposer({
-      text: post.text, vis: post.visibility, alt: post.alt_text,
-      imageUrl: post.image_missing ? null : post.image_url,
+      text: post.text, vis: post.visibility, images: keepItemsFrom(post.images),
       when: at > new Date() ? at : new Date(Date.now() + 5 * 60 * 1000),
       portfolio: post.portfolio === 'want',
     });
@@ -682,17 +773,26 @@
     resetComposer();
     state.mode = 'edit-draft';
     state.editingId = draft.id;
-    loadIntoComposer({ text: draft.text, vis: draft.visibility, alt: draft.alt_text, imageUrl: draft.image_missing ? null : draft.image_url, portfolio: draft.portfolio });
+    loadIntoComposer({ text: draft.text, vis: draft.visibility, images: keepItemsFrom(draft.images), portfolio: draft.portfolio });
     showView('compose');
     els.text.focus();
   }
 
+  // Server images -> fresh local files (used when the result is a brand-new post or a preview).
+  async function imagesAsNewItems(images, prefix) {
+    const items = [];
+    for (const [n, img] of (images || []).entries()) {
+      if (img.missing) continue;
+      items.push(newImageItem(await imageUrlToFile(img.url, `${prefix}-${n + 1}`), img.alt || ''));
+    }
+    return items;
+  }
+
   async function duplicatePost(post) {
     resetComposer();
-    loadIntoComposer({ text: post.text, vis: post.visibility, alt: post.alt_text, portfolio: post.portfolio === 'want' || post.portfolio === 'added' });
-    if (post.image_url && !post.image_missing) {
-      try { setImage(await imageUrlToFile(post.image_url, `post-${post.id}`)); } catch (err) { toast(err.message, 'error'); }
-    }
+    let images = [];
+    try { images = await imagesAsNewItems(post.images, `post-${post.id}`); } catch (err) { toast(err.message, 'error'); }
+    loadIntoComposer({ text: post.text, vis: post.visibility, images, portfolio: post.portfolio === 'want' || post.portfolio === 'added' });
     closeDrawer();
     showView('compose');
     toast('Copied into the editor. Pick a new time and schedule it.');
@@ -716,7 +816,7 @@
 
   els.discardBtn.addEventListener('click', async () => {
     const msg = state.mode === 'new'
-      ? { title: 'Clear the editor?', message: 'Your text and image will be removed.', ok: 'Clear', danger: true }
+      ? { title: 'Clear the editor?', message: 'Your text and images will be removed.', ok: 'Clear', danger: true }
       : { title: state.mode === 'edit-post' ? 'Stop editing?' : 'Close this draft?', message: 'Unsaved changes will be lost.', ok: 'Discard changes', danger: true };
     if (!(await confirmDialog(msg))) return;
     resetComposer();
@@ -740,13 +840,27 @@
     } catch (err) { toast(err.message, 'error'); }
   });
 
+  // The ordered image list is sent as "slots": keep server image #i, or upload new file #n.
+  function appendImages(fd, items) {
+    const slots = [];
+    let n = 0;
+    for (const it of items) {
+      if (it.kind === 'keep') {
+        slots.push({ keep: it.index, alt: it.alt });
+      } else {
+        fd.append('image_files', it.file, it.file.name || `image-${n + 1}.png`);
+        slots.push({ new: n, alt: it.alt });
+        n += 1;
+      }
+    }
+    fd.append('image_slots', JSON.stringify(slots));
+  }
+
   function composerForm() {
     const fd = new FormData();
     fd.append('text', els.text.value);
     fd.append('visibility', visibility());
-    if (currentImageSrc()) fd.append('alt_text', els.alt.value);
-    if (state.imageFile) fd.append('image', state.imageFile, state.imageFile.name || 'image.png');
-    if (state.mode !== 'new' && state.imageRemoved && !state.imageFile) fd.append('remove_image', '1');
+    appendImages(fd, state.images);
     if (wantsPortfolio()) fd.append('portfolio', '1');
     return fd;
   }
@@ -803,7 +917,7 @@
   }
 
   async function saveDraft() {
-    if (!els.text.value.trim() && !currentImageSrc()) { toast('Nothing to save yet.', 'error'); return; }
+    if (!els.text.value.trim() && !hasImages()) { toast('Nothing to save yet.', 'error'); return; }
     if (els.text.value.trim().length > MAX) { toast(`The draft is over ${MAX.toLocaleString()} characters.`, 'error'); return; }
     const editing = state.mode === 'edit-draft';
     els.saveDraftBtn.disabled = true;
@@ -812,12 +926,8 @@
         ? await api('PUT', `/api/drafts/${state.editingId}`, composerForm())
         : await api('POST', '/api/drafts', composerForm());
       if (editing) {
-        if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
-        state.objectUrl = null;
-        state.imageFile = null;
-        state.imageRemoved = false;
-        state.imageUrl = res.draft.image_url;
-        showImage();
+        // The server now holds every image; continue from its copy (indices may have changed).
+        setImages(keepItemsFrom(res.draft.images));
         toast('Draft updated.');
       } else {
         resetComposer();
@@ -921,9 +1031,12 @@
   function renderPostRow(p) {
     const d = postDate(p);
     let thumb;
+    const count = (p.images || []).length;
     if (!p.image_url) thumb = h('div', { class: 'thumb none' }, icon('draft'));
     else if (p.image_missing) thumb = h('div', { class: 'thumb missing' }, 'Image missing');
-    else thumb = h('img', { class: 'thumb', src: p.image_url, alt: p.alt_text || '', loading: 'lazy' });
+    else thumb = h('span', { class: 'thumb-wrap' },
+      h('img', { class: 'thumb', src: p.image_url, alt: p.alt_text || '', loading: 'lazy' }),
+      count > 1 ? h('span', { class: 'thumb-count', title: `${count} images` }, `+${count - 1}`) : null);
 
     let note = null;
     if (p.status === 'failed' && p.last_error) note = h('div', { class: 'row-error' }, p.last_error);
@@ -1071,7 +1184,9 @@
         h('div', { class: 'tile-emoji' }, '📝'),
         h('div', {}, h('div', { class: 'tile-title' }, firstLine(d.text, 42) || (d.image_url ? 'Image post' : `Draft #${d.id}`)),
           h('div', { class: 'tile-sub' }, `Edited ${fmtRelative(d.updated_at)} · ${visLabel(d.visibility)} · ${d.chars.toLocaleString()} chars`))),
-      d.image_url && !d.image_missing ? h('img', { class: 'tile-img', src: d.image_url, alt: d.alt_text || '', loading: 'lazy' }) : null,
+      d.image_url && !d.image_missing ? h('div', { class: 'tile-img-wrap' },
+        h('img', { class: 'tile-img', src: d.image_url, alt: d.alt_text || '', loading: 'lazy' }),
+        (d.images || []).length > 1 ? h('span', { class: 'thumb-count' }, `${d.images.length} images`) : null) : null,
       d.text ? h('p', { class: 'tile-text' }, d.text) : null,
       h('div', { class: 'tile-actions' },
         h('button', { class: 'btn primary sm', onclick: () => startEditDraft(d) }, icon('compose'), 'Continue'),
@@ -1162,8 +1277,8 @@
     els.drawerBody.replaceChildren(
       p.status === 'failed' && p.last_error ? h('div', { class: 'error-box' }, p.last_error) : null,
       p.portfolio_error ? h('div', { class: 'error-box soft' }, `Portfolio: ${p.portfolio_error}`) : null,
-      p.image_url && !p.image_missing ? h('img', { class: 'drawer-img', src: p.image_url, alt: p.alt_text || '' }) : null,
-      p.image_missing ? h('div', { class: 'error-box soft' }, 'The image file for this post is missing on disk.') : null,
+      drawerGallery(p),
+      (p.images || []).some((i) => i.missing) ? h('div', { class: 'error-box soft' }, 'An image file for this post is missing on disk.') : null,
       h('pre', { class: 'full-text' }, p.text),
       h('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])),
       h('div', {}, h('div', { class: 'label', style: 'margin-top:0' }, 'History'), h('ul', { class: 'timeline' }, timeline)),
@@ -1197,6 +1312,14 @@
         : b('Add to portfolio', 'briefcase', () => togglePortfolio(p, true)));
     }
     els.drawerFoot.replaceChildren(...actions);
+  }
+
+  function drawerGallery(p) {
+    const imgs = (p.images || []).filter((i) => !i.missing);
+    if (!imgs.length) return null;
+    return h('div', { class: `drawer-gallery${imgs.length === 1 ? ' single' : ''}` },
+      imgs.map((img, n) => h('a', { href: img.url, target: '_blank', rel: 'noopener', title: `Open image ${n + 1} full size` },
+        h('img', { src: img.url, alt: img.alt || `Image ${n + 1}`, loading: 'lazy' }))));
   }
 
   function refreshDrawer() {
@@ -1309,9 +1432,12 @@
     fd.append('when', state.whenNow ? 'now' : els.when.value);
     fd.append('visibility', visibility());
     try {
-      let file = state.imageFile;
-      if (!file && state.imageUrl && !state.imageRemoved) file = await imageUrlToFile(state.imageUrl, 'preview');
-      if (file) { fd.append('image', file, file.name || 'image.png'); fd.append('alt_text', els.alt.value); }
+      // Previews are built from uploads only, so images already on the server are fetched and re-sent.
+      const items = [];
+      for (const [n, it] of state.images.entries()) {
+        items.push(it.kind === 'new' ? it : { kind: 'new', file: await imageUrlToFile(it.url, `preview-${n + 1}`), alt: it.alt });
+      }
+      appendImages(fd, items);
       const res = await api('POST', '/api/portfolio/preview', fd);
       state.site.draftPath = res.path;
       els.siteDraftOption.hidden = false;
@@ -1521,7 +1647,6 @@
     if (!data || !data.text || !data.text.trim()) return;
     els.text.value = data.text;
     $(`input[name="visibility"][value="${data.visibility === 'CONNECTIONS' ? 'CONNECTIONS' : 'PUBLIC'}"]`).checked = true;
-    els.alt.value = data.alt || '';
     els.portfolioCheck.checked = !!data.portfolio;
     if (data.whenNow) setWhen('now');
     else if (data.when && new Date(data.when) > new Date()) setWhenDate(new Date(data.when));

@@ -170,31 +170,39 @@ class Portfolio:
             encoding="utf-8", newline="\n")
 
     def build_entry(self, post: Post) -> dict[str, Any]:
+        """Copy every image (in order) and describe the post. `image`/`alt` repeat the
+        first image so pages written for single images keep working."""
         eid = entry_id(post.post_urn or f"post-{post.id}")
-        image = None
-        if post.image_path and Path(post.image_path).is_file():
-            src = Path(post.image_path)
-            dest_dir = self.root / IMAGES_DIR
+        dest_dir = self.root / IMAGES_DIR
+        self.remove_images(eid)
+        images: list[dict[str, Any]] = []
+        for image in post.images:
+            src = Path(image.path)
+            if not src.is_file():
+                continue
             dest_dir.mkdir(parents=True, exist_ok=True)
-            self.remove_images(eid)
-            dest = dest_dir / f"{eid}{src.suffix.lower() or '.png'}"
+            n = len(images) + 1
+            dest = dest_dir / (f"{eid}{src.suffix.lower() or '.png'}" if n == 1
+                               else f"{eid}-{n}{src.suffix.lower() or '.png'}")
             shutil.copyfile(src, dest)
-            image = f"{IMAGES_DIR}/{dest.name}"
+            images.append({"src": f"{IMAGES_DIR}/{dest.name}", "alt": image.alt or None})
         return {
             "id": eid,
             "urn": post.post_urn,
             "url": f"https://www.linkedin.com/feed/update/{post.post_urn}/",
             "date": _iso(post.published_at or post.publish_at),
             "text": post.text,
-            "image": image,
-            "alt": (post.alt_text or None) if image else None,
+            "image": images[0]["src"] if images else None,
+            "alt": images[0]["alt"] if images else None,
+            "images": images,
         }
 
     def remove_images(self, eid: str) -> None:
         folder = self.root / IMAGES_DIR
         if folder.is_dir():
-            for f in folder.glob(f"{eid}.*"):
-                f.unlink(missing_ok=True)
+            for pattern in (f"{eid}.*", f"{eid}-*.*"):
+                for f in folder.glob(pattern):
+                    f.unlink(missing_ok=True)
 
 
 def _plural(n: int, word: str) -> str:
