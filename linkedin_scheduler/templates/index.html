@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>Post Scheduler</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='%234b47d6'/><path d='M12 6v6l4 2' stroke='white' stroke-width='2' fill='none' stroke-linecap='round'/></svg>">
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body data-max-chars="{{ max_chars }}">
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
+      Post Scheduler
+    </div>
+    <div class="topbar-status">
+      <span id="publisher-status" class="pill" title=""><span class="dot"></span><span class="pill-label">Starting…</span></span>
+      <span id="account" class="pill">…</span>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden>
+    <span class="banner-text"></span>
+    <span class="banner-actions"></span>
+  </div>
+
+  <main class="layout">
+    <section class="card composer" aria-labelledby="composer-title">
+      <div class="card-head">
+        <h2 id="composer-title">New post</h2>
+        <button type="button" id="cancel-edit" class="btn ghost small" hidden>Discard changes</button>
+      </div>
+
+      <form id="composer" novalidate>
+        <label for="text" class="label">What do you want to share?</label>
+        <textarea id="text" rows="9" placeholder="I'm happy to share that I've completed…"></textarea>
+        <div class="under-field">
+          <span class="hint">Line breaks and emoji are kept. #hashtags and @names post as plain text.</span>
+          <span id="counter" class="counter">0 / 3,000</span>
+        </div>
+
+        <div class="label">Image <span class="muted">· optional · PNG, JPG or GIF, up to 10 MB</span></div>
+        <input id="image" type="file" accept="image/png,image/jpeg,image/gif" hidden>
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Add an image: browse, drop or paste">
+          <div class="dz-empty">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>
+            <div><strong>Drop an image</strong>, <u>browse</u>, or press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste</div>
+            <div class="muted small">Certificate is a PDF? Press <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, select it, then paste here.</div>
+          </div>
+          <div class="dz-preview" hidden>
+            <img alt="Selected image">
+            <button type="button" class="remove-image" aria-label="Remove image">✕</button>
+          </div>
+        </div>
+        <div id="alt-wrap" class="field" hidden>
+          <label for="alt" class="label">Describe the image <span class="muted">· for people using screen readers</span></label>
+          <input id="alt" type="text" maxlength="1000" placeholder="e.g. Certificate of completion for Python for Everybody, Coursera">
+        </div>
+
+        <div class="label">Who can see it</div>
+        <div class="segmented" role="radiogroup" aria-label="Audience">
+          <label><input type="radio" name="visibility" value="PUBLIC" checked><span>Anyone</span></label>
+          <label><input type="radio" name="visibility" value="CONNECTIONS"><span>Connections only</span></label>
+        </div>
+
+        <label for="when" class="label">When</label>
+        <div class="when-row">
+          <input id="when" type="datetime-local">
+          <span id="when-hint" class="muted small"></span>
+        </div>
+        <div class="chips" role="group" aria-label="Quick times">
+          <button type="button" class="chip" data-when="now">Now</button>
+          <button type="button" class="chip" data-when="+60">In 1 hour</button>
+          <button type="button" class="chip" data-when="tomorrow-9">Tomorrow 9:00</button>
+          <button type="button" class="chip" data-when="tomorrow-18">Tomorrow 18:00</button>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" id="submit" class="btn primary">Schedule post</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card preview-card" aria-labelledby="preview-title">
+      <div class="card-head"><h2 id="preview-title">Preview</h2></div>
+      <article class="preview">
+        <header class="pv-head">
+          <div class="avatar" id="pv-avatar">?</div>
+          <div>
+            <div class="pv-name" id="pv-name">You</div>
+            <div class="muted small" id="pv-meta">Anyone</div>
+          </div>
+        </header>
+        <div class="pv-text" id="pv-text"></div>
+        <img id="pv-image" alt="" hidden>
+      </article>
+      <p class="muted small preview-note">Roughly how it will read. LinkedIn shows a "…more" link on long posts.</p>
+    </section>
+
+    <section class="card queue" aria-labelledby="queue-title">
+      <div class="card-head wrap">
+        <h2 id="queue-title">Your posts</h2>
+        <div class="tabs" role="tablist">
+          <button class="tab active" role="tab" data-filter="upcoming">Scheduled <span class="count" id="count-upcoming"></span></button>
+          <button class="tab" role="tab" data-filter="published">Published <span class="count" id="count-published"></span></button>
+          <button class="tab" role="tab" data-filter="failed">Failed <span class="count" id="count-failed"></span></button>
+          <button class="tab" role="tab" data-filter="all">All</button>
+        </div>
+      </div>
+      <ul id="posts" class="posts"></ul>
+      <p id="empty" class="empty" hidden></p>
+    </section>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,270 @@
+import io
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest import mock
+
+from linkedin_scheduler.storage import Store, TokenRecord
+from linkedin_scheduler.timeutil import to_db, utc_now
+from linkedin_scheduler.web import BackgroundPublisher, create_app
+
+from .helpers import make_config
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+PDF = b"%PDF-1.7 certificate"
+
+
+def local_in(hours: float) -> str:
+    """A datetime-local style string (naive local time), like the browser sends."""
+    return (utc_now() + timedelta(hours=hours)).astimezone().strftime("%Y-%m-%dT%H:%M")
+
+
+class WebAppTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.cfg = make_config(self.tmp)
+        self.app = create_app(self.cfg)
+        self.client = self.app.test_client()
+        self.token = self.app.config["CSRF_TOKEN"]
+        self.uploads = self.tmp / "uploads"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def store(self):
+        return Store(self.cfg.db_path)
+
+    def send(self, method, url, data=None, **kw):
+        headers = kw.pop("headers", {"X-CSRF-Token": self.token})
+        return self.client.open(url, method=method, data=data, headers=headers,
+                                content_type="multipart/form-data" if data else None, **kw)
+
+    def create(self, text="Hello", when=None, **extra):
+        data = {"text": text, "when": when or local_in(2), "visibility": "PUBLIC", **extra}
+        return self.send("POST", "/api/posts", data)
+
+
+class SecurityTests(WebAppTestBase):
+    def test_index_embeds_csrf_token(self):
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn(self.token, resp.get_data(as_text=True))
+
+    def test_write_without_csrf_token_is_refused(self):
+        resp = self.send("POST", "/api/posts", {"text": "x", "when": "now"}, headers={})
+        self.assertEqual(resp.status_code, 403)
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts(), [])
+
+    def test_wrong_csrf_token_is_refused(self):
+        resp = self.send("POST", "/api/posts", {"text": "x", "when": "now"}, headers={"X-CSRF-Token": "guess"})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_foreign_host_is_refused(self):
+        resp = self.client.get("/api/posts", headers={"Host": "evil.example:8765"})
+        self.assertEqual(resp.status_code, 403)
+
+
+class _Closing:
+    def __init__(self, store):
+        self.store = store
+
+    def __enter__(self):
+        return self.store
+
+    def __exit__(self, *exc):
+        self.store.close()
+
+
+class CreatePostTests(WebAppTestBase):
+    def test_text_post_is_queued_in_local_time(self):
+        when = local_in(3)
+        resp = self.create("Hi there", when=when, visibility="CONNECTIONS")
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        post = resp.get_json()["post"]
+        self.assertEqual((post["status"], post["visibility"], post["text"]), ("queued", "CONNECTIONS", "Hi there"))
+        with _Closing(self.store()) as s:
+            stored = s.get_post(post["id"])
+        self.assertEqual(stored.publish_at.astimezone().strftime("%Y-%m-%dT%H:%M"), when)
+
+    def test_now_is_due_immediately(self):
+        resp = self.create("Right now", when="now")
+        self.assertEqual(resp.status_code, 201)
+        with _Closing(self.store()) as s:
+            self.assertEqual([p.text for p in s.due_posts(utc_now() + timedelta(seconds=1))], ["Right now"])
+
+    def test_crlf_normalised_and_text_trimmed(self):
+        self.create('  Line "one"\r\n\r\nLine two  ')
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts()[0].text, 'Line "one"\n\nLine two')
+
+    def test_png_upload_is_stored_and_served(self):
+        resp = self.create("Cert", image=(io.BytesIO(PNG), "certificate.png"), alt_text="My certificate")
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        post = resp.get_json()["post"]
+        self.assertEqual(post["alt_text"], "My certificate")
+        files = list(self.uploads.iterdir())
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].suffix, ".png")
+        img = self.client.get(post["image_url"])
+        self.assertEqual(img.status_code, 200)
+        self.assertEqual(img.data, PNG)
+
+    def test_type_detected_from_content_not_name(self):
+        resp = self.create("Cert", image=(io.BytesIO(JPG), "looks-like.png"))
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(next(self.uploads.iterdir()).suffix, ".jpg")
+
+    def test_pdf_rejected_with_screenshot_tip(self):
+        resp = self.create("Cert", image=(io.BytesIO(PDF), "certificate.pdf"))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("Win + Shift + S", resp.get_json()["error"])
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts(), [])
+
+    def test_alt_text_dropped_without_image(self):
+        self.create("No pic", alt_text="orphan")
+        with _Closing(self.store()) as s:
+            self.assertIsNone(s.list_posts()[0].alt_text)
+
+    def test_validation_errors(self):
+        cases = [
+            ({"text": "a" * 3001}, "3000"),
+            ({"text": "   "}, "empty"),
+            ({"when": "2020-01-01T09:00"}, "past"),
+            ({"when": ""}, "when"),
+            ({"visibility": "EVERYONE"}, "Audience"),
+        ]
+        for override, needle in cases:
+            with self.subTest(override=override):
+                data = {"text": "ok", "when": local_in(1), "visibility": "PUBLIC", **override}
+                resp = self.send("POST", "/api/posts", data)
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn(needle, resp.get_json()["error"])
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts(), [])
+
+
+class ManagePostTests(WebAppTestBase):
+    def test_edit_replaces_image_and_deletes_old_upload(self):
+        post = self.create("v1", image=(io.BytesIO(PNG), "a.png")).get_json()["post"]
+        old_file = next(self.uploads.iterdir())
+        with _Closing(self.store()) as s:
+            s.set_image_urn(post["id"], "urn:li:image:OLD")
+
+        resp = self.send("PUT", f"/api/posts/{post['id']}",
+                         {"text": "v2", "when": local_in(5), "visibility": "PUBLIC",
+                          "alt_text": "new", "image": (io.BytesIO(JPG), "b.jpg")})
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertFalse(old_file.exists())
+        with _Closing(self.store()) as s:
+            p = s.get_post(post["id"])
+        self.assertEqual((p.text, p.alt_text, p.image_urn), ("v2", "new", None))
+        self.assertTrue(p.image_path.endswith(".jpg"))
+
+    def test_edit_can_remove_image(self):
+        post = self.create("pic", image=(io.BytesIO(PNG), "a.png"), alt_text="x").get_json()["post"]
+        self.send("PUT", f"/api/posts/{post['id']}",
+                  {"text": "pic", "when": local_in(5), "visibility": "PUBLIC", "remove_image": "1"})
+        with _Closing(self.store()) as s:
+            p = s.get_post(post["id"])
+        self.assertEqual((p.image_path, p.alt_text), (None, None))
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_edit_keeps_image_when_untouched(self):
+        post = self.create("pic", image=(io.BytesIO(PNG), "a.png")).get_json()["post"]
+        self.send("PUT", f"/api/posts/{post['id']}",
+                  {"text": "edited", "when": local_in(5), "visibility": "PUBLIC", "alt_text": "added later"})
+        with _Closing(self.store()) as s:
+            p = s.get_post(post["id"])
+        self.assertIsNotNone(p.image_path)
+        self.assertEqual(p.alt_text, "added later")
+
+    def test_only_queued_posts_can_be_edited(self):
+        post = self.create("x").get_json()["post"]
+        self.send("POST", f"/api/posts/{post['id']}/cancel")
+        resp = self.send("PUT", f"/api/posts/{post['id']}", {"text": "y", "when": local_in(1), "visibility": "PUBLIC"})
+        self.assertEqual(resp.status_code, 409)
+
+    def test_cancel_then_remove(self):
+        post = self.create("x", image=(io.BytesIO(PNG), "a.png")).get_json()["post"]
+        self.assertEqual(self.send("DELETE", f"/api/posts/{post['id']}").status_code, 409)  # must cancel first
+        self.assertEqual(self.send("POST", f"/api/posts/{post['id']}/cancel").status_code, 200)
+        self.assertEqual(self.send("DELETE", f"/api/posts/{post['id']}").status_code, 200)
+        self.assertEqual(self.client.get("/api/posts").get_json()["posts"], [])
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_retry_failed_post_goes_out_now(self):
+        post = self.create("x").get_json()["post"]
+        with _Closing(self.store()) as s:
+            s.conn.execute("UPDATE posts SET publish_at = ? WHERE id = ?",
+                           (to_db(utc_now() - timedelta(hours=1)), post["id"]))
+            s.claim(post["id"])
+            s.mark_failed(post["id"], 5, "HTTP 503 (gave up)")
+        resp = self.send("POST", f"/api/posts/{post['id']}/retry")
+        self.assertEqual(resp.status_code, 200)
+        with _Closing(self.store()) as s:
+            p = s.get_post(post["id"])
+            self.assertEqual((p.status, p.attempts, p.last_error), ("queued", 0, None))
+            self.assertEqual([x.id for x in s.due_posts(utc_now() + timedelta(seconds=1))], [post["id"]])
+
+    def test_delete_on_linkedin(self):
+        post = self.create("x").get_json()["post"]
+        with _Closing(self.store()) as s:
+            s.save_token(TokenRecord("TOK", utc_now() + timedelta(days=30), author_urn="urn:li:person:me"))
+            s.claim(post["id"])
+            s.mark_published(post["id"], 1, "urn:li:share:99")
+        with mock.patch("linkedin_scheduler.web.LinkedInClient") as client_cls:
+            resp = self.send("POST", f"/api/posts/{post['id']}/delete-on-linkedin")
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        client_cls.assert_called_once_with("TOK", self.cfg.api_version)
+        client_cls.return_value.delete_post.assert_called_once_with("urn:li:share:99")
+        self.assertEqual(self.client.get("/api/posts").get_json()["posts"], [])
+
+    def test_delete_on_linkedin_needs_login(self):
+        post = self.create("x").get_json()["post"]
+        with _Closing(self.store()) as s:
+            s.claim(post["id"])
+            s.mark_published(post["id"], 1, "urn:li:share:99")
+        resp = self.send("POST", f"/api/posts/{post['id']}/delete-on-linkedin")
+        self.assertEqual(resp.status_code, 401)
+        self.assertTrue(resp.get_json()["needs_login"])
+
+
+class StatusTests(WebAppTestBase):
+    def test_not_logged_in(self):
+        data = self.client.get("/api/status").get_json()
+        self.assertIsNone(data["account"])
+        self.assertEqual(data["max_chars"], 3000)
+
+    def test_logged_in(self):
+        with _Closing(self.store()) as s:
+            s.save_token(TokenRecord("TOK", utc_now() + timedelta(days=59, hours=1),
+                                     author_urn="urn:li:person:me", name="Ada Lovelace"))
+        a = self.client.get("/api/status").get_json()["account"]
+        self.assertEqual((a["name"], a["days_left"], a["expired"], a["refreshable"]), ("Ada Lovelace", 59, False, False))
+        self.assertNotIn("access_token", str(a))
+
+
+class BackgroundPublisherTests(unittest.TestCase):
+    def test_auth_problem_is_reported_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(Path(tmp))
+            store = Store(cfg.db_path)
+            try:
+                store.add_post("due", utc_now() - timedelta(seconds=1), "PUBLIC")
+                publisher = BackgroundPublisher(cfg)
+                publisher.run_once(store)
+                snap = publisher.snapshot()
+                self.assertIn("login", snap["last_error"])
+                self.assertIsNotNone(snap["last_run"])
+                self.assertEqual(store.list_posts()[0].status, "queued")
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

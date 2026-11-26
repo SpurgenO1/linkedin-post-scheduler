@@ -1,0 +1,30 @@
+# Secrets and local state (the database holds your access token)
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Your own post drafts and images (certificates etc.) - keep them off GitHub
+posts/
+uploads/
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+desktop.ini
+.DS_Store
