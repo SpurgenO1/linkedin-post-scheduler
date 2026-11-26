@@ -43,6 +43,11 @@ class Config:
     redirect_uri: str
     api_version: str
     db_path: Path
+    # Optional: mirror chosen posts into a static portfolio site (a git repo).
+    portfolio_dir: Path | None = None
+    portfolio_auto_push: bool = True
+    portfolio_commit_name: str | None = None
+    portfolio_commit_email: str | None = None
 
     def require_credentials(self) -> None:
         missing = [
@@ -83,10 +88,19 @@ def load_config() -> Config:
     if not db_path.is_absolute():
         db_path = base_dir / db_path
 
+    portfolio_raw = os.environ.get("PORTFOLIO_DIR", "").strip().strip('"')
+    portfolio_dir = Path(portfolio_raw).expanduser() if portfolio_raw else None
+    if portfolio_dir is not None and not portfolio_dir.is_absolute():
+        portfolio_dir = base_dir / portfolio_dir
+
     return Config(
         client_id=os.environ.get("LINKEDIN_CLIENT_ID", "").strip(),
         client_secret=os.environ.get("LINKEDIN_CLIENT_SECRET", "").strip(),
         redirect_uri=os.environ.get("LINKEDIN_REDIRECT_URI", "").strip() or DEFAULT_REDIRECT_URI,
         api_version=os.environ.get("LINKEDIN_API_VERSION", "").strip() or DEFAULT_API_VERSION,
         db_path=db_path,
+        portfolio_dir=portfolio_dir,
+        portfolio_auto_push=os.environ.get("PORTFOLIO_AUTO_PUSH", "true").strip().lower() not in ("0", "false", "no", "off"),
+        portfolio_commit_name=os.environ.get("PORTFOLIO_COMMIT_NAME", "").strip() or None,
+        portfolio_commit_email=os.environ.get("PORTFOLIO_COMMIT_EMAIL", "").strip() or None,
     )

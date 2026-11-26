@@ -156,10 +156,16 @@ def run_due(
     return summary
 
 
+PORTFOLIO_RETRY_AFTER = timedelta(minutes=5)
+
+
 def worker_loop(cfg: Config, store: Store, interval: float, sleep: Callable[[float], None] = time.sleep) -> None:
     """Poll forever. AuthError/ConfigError propagate (the CLI exits loudly); anything else
-    is logged and the loop carries on."""
+    is logged and the loop carries on. Portfolio problems never stop publishing."""
+    from . import portfolio  # local import keeps the worker usable without a portfolio
+
     log.info("Worker polling every %ss. Ctrl+C to stop.", interval)
+    next_portfolio = utc_now()
     while True:
         try:
             run_due(cfg, store)
@@ -167,4 +173,13 @@ def worker_loop(cfg: Config, store: Store, interval: float, sleep: Callable[[flo
             raise
         except Exception:
             log.exception("Worker pass failed; will try again next interval")
+        if cfg.portfolio_dir and utc_now() >= next_portfolio:
+            try:
+                result = portfolio.sync(cfg, store)
+                if result and (result.added or result.removed or result.pushed):
+                    log.info("Portfolio: +%d / -%d update(s)%s", len(result.added), len(result.removed),
+                             ", pushed" if result.pushed else "")
+            except portfolio.PortfolioError as exc:
+                log.warning("Portfolio not updated: %s (retrying in 5 min)", exc)
+                next_portfolio = utc_now() + PORTFOLIO_RETRY_AFTER
         sleep(interval)

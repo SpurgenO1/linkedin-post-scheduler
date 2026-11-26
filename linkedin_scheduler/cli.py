@@ -161,6 +161,16 @@ def cmd_run(args: argparse.Namespace, cfg: Config, store: Store) -> int:
     if summary.nothing_happened:
         print("Nothing due.")
     _print_summary(summary)
+    if cfg.portfolio_dir:
+        from . import portfolio
+        try:
+            result = portfolio.sync(cfg, store)
+            if result and (result.added or result.removed or result.pushed or result.unpushed):
+                print(f"Portfolio: +{len(result.added)} / -{len(result.removed)} update(s)"
+                      + (", pushed to GitHub" if result.pushed else "")
+                      + (f", {result.unpushed} commit(s) not pushed yet" if result.unpushed else ""))
+        except portfolio.PortfolioError as exc:
+            print(f"Portfolio not updated: {exc}", file=sys.stderr)
     return EXIT_USER_ERROR if (summary.failed or summary.interrupted) else EXIT_OK
 
 

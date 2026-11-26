@@ -15,18 +15,18 @@ import secrets
 import threading
 import uuid
 import webbrowser
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from flask import Flask, abort, g, jsonify, render_template, request, send_file
 from werkzeug.datastructures import FileStorage
 
-from . import auth
+from . import auth, portfolio
 from .api import APIError, LinkedInClient, LinkedInError
 from .config import MAX_ATTEMPTS, MAX_POST_CHARS, Config, ConfigError
 from .little_text import linkedin_length, validate_post_text
-from .storage import Post, Store
+from .storage import Post, Snippet, Store
 from .timeutil import parse_when, utc_now
 from .worker import run_due
 
@@ -72,6 +72,25 @@ def post_json(p: Post) -> dict[str, Any]:
         "alt_text": p.alt_text,
         "image_url": f"/api/posts/{p.id}/image?v={int(p.updated_at.timestamp())}" if p.image_path else None,
         "image_missing": bool(p.image_path) and not Path(p.image_path).is_file(),
+        "portfolio": p.portfolio,
+        "portfolio_error": p.portfolio_error,
+    }
+
+
+def snippet_json(s: Snippet) -> dict[str, Any]:
+    return {
+        "id": s.id,
+        "kind": s.kind,
+        "title": s.title,
+        "text": s.text,
+        "chars": linkedin_length(s.text),
+        "visibility": s.visibility,
+        "alt_text": s.alt_text,
+        "created_at": _iso(s.created_at),
+        "updated_at": _iso(s.updated_at),
+        "image_url": f"/api/drafts/{s.id}/image?v={int(s.updated_at.timestamp())}" if s.image_path else None,
+        "image_missing": bool(s.image_path) and not Path(s.image_path).is_file(),
+        "portfolio": s.portfolio,
     }
 
 
@@ -124,12 +143,17 @@ class BackgroundPublisher:
         self._thread: threading.Thread | None = None
         self.last_run: datetime | None = None
         self.last_error: str | None = None
+        self.portfolio_error: str | None = None
+        self.portfolio_unpushed: int | None = None
+        self.portfolio_last_sync: datetime | None = None
+        self._portfolio_next = utc_now()
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, name="publisher", daemon=True)
         self._thread.start()
 
     def wake(self) -> None:
+        self._portfolio_next = utc_now()  # a user action retries the portfolio right away
         self._wake.set()
 
     def stop(self) -> None:
@@ -148,6 +172,29 @@ class BackgroundPublisher:
         with self._lock:
             self.last_run = utc_now()
             self.last_error = error
+        self.sync_portfolio(store)
+
+    def sync_portfolio(self, store: Store) -> None:
+        """Portfolio problems are reported, never allowed to stop publishing."""
+        if self.cfg.portfolio_dir is None or utc_now() < self._portfolio_next:
+            return
+        try:
+            result = portfolio.sync(self.cfg, store)
+            p_error, unpushed = None, (result.unpushed if result else None)
+            if result and (result.added or result.removed or result.pushed):
+                log.info("Portfolio: +%d / -%d update(s)%s", len(result.added), len(result.removed),
+                         ", pushed" if result.pushed else "")
+        except portfolio.PortfolioError as exc:
+            p_error, unpushed = str(exc), self.portfolio_unpushed
+            self._portfolio_next = utc_now() + timedelta(seconds=AUTH_BACKOFF_SECONDS)
+        except Exception as exc:
+            log.exception("Portfolio sync failed")
+            p_error, unpushed = f"Unexpected error: {exc!r}", self.portfolio_unpushed
+            self._portfolio_next = utc_now() + timedelta(seconds=AUTH_BACKOFF_SECONDS)
+        with self._lock:
+            self.portfolio_error = p_error
+            self.portfolio_unpushed = unpushed
+            self.portfolio_last_sync = utc_now()
 
     def _loop(self) -> None:
         store = Store(self.cfg.db_path)
@@ -168,6 +215,14 @@ class BackgroundPublisher:
                 "last_run": _iso(self.last_run),
                 "last_error": self.last_error,
                 "interval": self.interval,
+            }
+
+    def portfolio_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "last_error": self.portfolio_error,
+                "unpushed": self.portfolio_unpushed,
+                "last_sync": _iso(self.portfolio_last_sync),
             }
 
 
@@ -284,7 +339,29 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             raise WebError(f"Post #{post_id} not found.", 404)
         return post
 
-    def parse_form() -> tuple[str, datetime, str, str | None]:
+    def portfolio_flag(visibility: str) -> bool:
+        if request.form.get("portfolio") != "1":
+            return False
+        if cfg.portfolio_dir is None:
+            raise WebError("Portfolio isn't set up. Add PORTFOLIO_DIR to .env and restart the app.")
+        if visibility != "PUBLIC":
+            raise WebError("Only posts visible to Anyone can go on your portfolio.")
+        return True
+
+    def sync_portfolio_soon() -> str | None:
+        """Hand portfolio work to the publisher, or do it now if there isn't one."""
+        if cfg.portfolio_dir is None:
+            return None
+        if publisher:
+            publisher.wake()
+            return None
+        try:
+            portfolio.sync(cfg, store())
+        except portfolio.PortfolioError as exc:
+            return str(exc)
+        return None
+
+    def parse_form() -> tuple[str, datetime, str, str | None, bool]:
         text = request.form.get("text", "").replace("\r\n", "\n").strip()
         when = request.form.get("when", "").strip()
         visibility = request.form.get("visibility", "PUBLIC")
@@ -298,7 +375,7 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
             raise WebError(str(exc)) from None
         if visibility not in ("PUBLIC", "CONNECTIONS"):
             raise WebError("Audience must be Public or Connections only.")
-        return text, publish_at, visibility, alt
+        return text, publish_at, visibility, alt, portfolio_flag(visibility)
 
     # --- pages & status ---
 
@@ -320,10 +397,18 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
                 "days_left": max(0, (rec.expires_at - now).days),
                 "refreshable": bool(rec.refresh_token),
             }
+        portfolio_info = {"enabled": cfg.portfolio_dir is not None}
+        if cfg.portfolio_dir is not None:
+            portfolio_info.update(
+                folder=cfg.portfolio_dir.name,
+                auto_push=cfg.portfolio_auto_push,
+                **(publisher.portfolio_snapshot() if publisher else {"last_error": None, "unpushed": None, "last_sync": None}),
+            )
         return jsonify(
             account=account,
             publisher=publisher.snapshot() if publisher else None,
             login=login_mgr.snapshot(),
+            portfolio=portfolio_info,
             api_version=cfg.api_version,
             max_chars=MAX_POST_CHARS,
             max_attempts=MAX_ATTEMPTS,
@@ -341,9 +426,22 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
 
     @app.post("/api/posts")
     def create_post():
-        text, publish_at, visibility, alt = parse_form()
-        image_path = save_upload(request.files.get("image"), uploads_dir)
-        post_id = store().add_post(text, publish_at, visibility, image_path, alt if image_path else None)
+        text, publish_at, visibility, alt, show_on_portfolio = parse_form()
+        draft_id = request.form.get("draft_id", "").strip()
+        draft = store().get_snippet(int(draft_id), "draft") if draft_id.isdigit() else None
+        new_image = save_upload(request.files.get("image"), uploads_dir)
+        if new_image:
+            image_path = new_image
+        elif draft and draft.image_path and request.form.get("remove_image") != "1":
+            image_path = draft.image_path  # scheduling a draft keeps its image
+        else:
+            image_path = None
+        post_id = store().add_post(text, publish_at, visibility, image_path, alt if image_path else None,
+                                   portfolio=show_on_portfolio)
+        if draft:
+            store().delete_snippet(draft.id)
+            if draft.image_path and draft.image_path != image_path:
+                discard_upload(draft.image_path, uploads_dir)
         wake_publisher()
         return jsonify(post=post_json(store().get_post(post_id))), 201
 
@@ -352,7 +450,7 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         post = get_post_or_404(post_id)
         if post.status != "queued":
             raise WebError(f"This post is {post.status}; only scheduled posts can be edited.", 409)
-        text, publish_at, visibility, alt = parse_form()
+        text, publish_at, visibility, alt, show_on_portfolio = parse_form()
         new_image = save_upload(request.files.get("image"), uploads_dir)
         if new_image:
             image_path, image_changed = new_image, True
@@ -361,7 +459,8 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         else:
             image_path, image_changed = post.image_path, False
         updated = store().update_post(
-            post_id, text, publish_at, visibility, image_path, alt if image_path else None, image_changed
+            post_id, text, publish_at, visibility, image_path, alt if image_path else None, image_changed,
+            portfolio=show_on_portfolio,
         )
         if not updated:
             discard_upload(new_image, uploads_dir)
@@ -405,9 +504,36 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         except APIError as exc:
             if exc.status != 404:  # 404: already deleted on LinkedIn, just tidy up
                 raise
+        warning = None
+        if post.portfolio in ("added", "remove") and cfg.portfolio_dir is not None:
+            try:  # the link would be dead, so take it off the portfolio too
+                if portfolio.remove_now(cfg, post.post_urn):
+                    warning = sync_portfolio_soon()
+            except portfolio.PortfolioError as exc:
+                warning = f"Deleted from LinkedIn, but your portfolio wasn't updated: {exc}"
         store().remove_post(post_id)
         discard_upload(post.image_path, uploads_dir)
-        return jsonify(ok=True)
+        return jsonify(ok=True, warning=warning)
+
+    @app.post("/api/posts/<int:post_id>/portfolio")
+    def set_post_portfolio(post_id: int):
+        post = get_post_or_404(post_id)
+        if cfg.portfolio_dir is None:
+            raise WebError("Portfolio isn't set up. Add PORTFOLIO_DIR to .env and restart the app.", 409)
+        show = bool((request.get_json(silent=True) or {}).get("show"))
+        if show and post.visibility != "PUBLIC":
+            raise WebError("Only posts visible to Anyone can go on your portfolio.", 409)
+        if post.status not in ("queued", "publishing", "published"):
+            raise WebError(f"This post is {post.status}, so it can't go on your portfolio.", 409)
+        if show:
+            state = "added" if post.portfolio == "added" else "want"
+        elif post.portfolio in ("added", "remove"):
+            state = "remove"
+        else:
+            state = None
+        store().set_portfolio(post_id, state)
+        warning = sync_portfolio_soon() if post.status == "published" else None
+        return jsonify(post=post_json(store().get_post(post_id)), warning=warning)
 
     @app.get("/api/posts/<int:post_id>/image")
     def post_image(post_id: int):
@@ -415,6 +541,98 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         if not post.image_path or not Path(post.image_path).is_file():
             abort(404)
         return send_file(post.image_path, max_age=0)
+
+    # --- drafts ---
+
+    def get_snippet_or_404(snippet_id: int, kind: str) -> Snippet:
+        snippet = store().get_snippet(snippet_id, kind)
+        if snippet is None:
+            raise WebError(f"{kind.title()} #{snippet_id} not found.", 404)
+        return snippet
+
+    def parse_draft_form() -> tuple[str, str, str | None, bool]:
+        text = request.form.get("text", "").replace("\r\n", "\n").strip()
+        visibility = request.form.get("visibility", "PUBLIC")
+        if visibility not in ("PUBLIC", "CONNECTIONS"):
+            raise WebError("Audience must be Public or Connections only.")
+        if linkedin_length(text) > MAX_POST_CHARS:
+            raise WebError(f"Draft is over LinkedIn's {MAX_POST_CHARS}-character limit.")
+        return (text, visibility, request.form.get("alt_text", "").strip() or None,
+                portfolio_flag(visibility))
+
+    @app.get("/api/drafts")
+    def list_drafts():
+        return jsonify(drafts=[snippet_json(s) for s in store().list_snippets("draft")])
+
+    @app.post("/api/drafts")
+    def create_draft():
+        text, visibility, alt, show_on_portfolio = parse_draft_form()
+        image_path = save_upload(request.files.get("image"), uploads_dir)
+        if not text and not image_path:
+            raise WebError("Nothing to save yet. Write something or add an image.")
+        draft_id = store().add_snippet("draft", text, visibility=visibility, image_path=image_path,
+                                       alt_text=alt if image_path else None, portfolio=show_on_portfolio)
+        return jsonify(draft=snippet_json(store().get_snippet(draft_id))), 201
+
+    @app.put("/api/drafts/<int:draft_id>")
+    def update_draft(draft_id: int):
+        draft = get_snippet_or_404(draft_id, "draft")
+        text, visibility, alt, show_on_portfolio = parse_draft_form()
+        new_image = save_upload(request.files.get("image"), uploads_dir)
+        if new_image:
+            image_path, changed = new_image, True
+        elif request.form.get("remove_image") == "1":
+            image_path, changed = None, draft.image_path is not None
+        else:
+            image_path, changed = draft.image_path, False
+        if not text and not image_path:
+            discard_upload(new_image, uploads_dir)
+            raise WebError("Nothing to save. Write something or add an image.")
+        store().update_snippet(draft_id, text, visibility, image_path, alt if image_path else None,
+                               portfolio=show_on_portfolio)
+        if changed:
+            discard_upload(draft.image_path, uploads_dir)
+        return jsonify(draft=snippet_json(store().get_snippet(draft_id)))
+
+    @app.delete("/api/drafts/<int:draft_id>")
+    def delete_draft(draft_id: int):
+        draft = get_snippet_or_404(draft_id, "draft")
+        store().delete_snippet(draft_id)
+        discard_upload(draft.image_path, uploads_dir)
+        return jsonify(ok=True)
+
+    @app.get("/api/drafts/<int:draft_id>/image")
+    def draft_image(draft_id: int):
+        draft = get_snippet_or_404(draft_id, "draft")
+        if not draft.image_path or not Path(draft.image_path).is_file():
+            abort(404)
+        return send_file(draft.image_path, max_age=0)
+
+    # --- templates (text only) ---
+
+    @app.get("/api/templates")
+    def list_templates():
+        return jsonify(templates=[snippet_json(s) for s in store().list_snippets("template")])
+
+    @app.post("/api/templates")
+    def create_template():
+        data = request.get_json(silent=True) or {}
+        title = str(data.get("title", "")).strip()
+        text = str(data.get("text", "")).replace("\r\n", "\n").strip()
+        if not title or len(title) > 80:
+            raise WebError("Give the template a name (up to 80 characters).")
+        if not text:
+            raise WebError("The template is empty.")
+        if linkedin_length(text) > MAX_POST_CHARS:
+            raise WebError(f"Template is over LinkedIn's {MAX_POST_CHARS}-character limit.")
+        template_id = store().add_snippet("template", text, title=title)
+        return jsonify(template=snippet_json(store().get_snippet(template_id))), 201
+
+    @app.delete("/api/templates/<int:template_id>")
+    def delete_template(template_id: int):
+        get_snippet_or_404(template_id, "template")
+        store().delete_snippet(template_id)
+        return jsonify(ok=True)
 
     return app
 

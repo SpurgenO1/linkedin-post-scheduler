@@ -234,6 +234,99 @@ class ManagePostTests(WebAppTestBase):
         self.assertTrue(resp.get_json()["needs_login"])
 
 
+class DraftAndTemplateTests(WebAppTestBase):
+    def save_draft(self, **fields):
+        data = {"text": "idea", "visibility": "PUBLIC", **fields}
+        return self.send("POST", "/api/drafts", data)
+
+    def test_draft_roundtrip_with_image(self):
+        resp = self.save_draft(text="Half-written", image=(io.BytesIO(PNG), "a.png"), alt_text="cert")
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        draft = resp.get_json()["draft"]
+        self.assertEqual(self.client.get(draft["image_url"]).data, PNG)
+        listed = self.client.get("/api/drafts").get_json()["drafts"]
+        self.assertEqual([d["text"] for d in listed], ["Half-written"])
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts(), [])  # a draft is never queued
+
+    def test_empty_draft_rejected(self):
+        self.assertEqual(self.save_draft(text="  ").status_code, 400)
+
+    def test_update_draft_replaces_image(self):
+        draft = self.save_draft(image=(io.BytesIO(PNG), "a.png")).get_json()["draft"]
+        old = next(self.uploads.iterdir())
+        resp = self.send("PUT", f"/api/drafts/{draft['id']}",
+                         {"text": "better", "visibility": "CONNECTIONS", "image": (io.BytesIO(JPG), "b.jpg")})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["draft"]["visibility"], "CONNECTIONS")
+        self.assertFalse(old.exists())
+
+    def test_scheduling_a_draft_moves_its_image_and_removes_draft(self):
+        draft = self.save_draft(text="ship it", image=(io.BytesIO(PNG), "a.png"), alt_text="pic").get_json()["draft"]
+        resp = self.create("ship it", draft_id=str(draft["id"]), alt_text="pic")
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        post = resp.get_json()["post"]
+        self.assertIsNotNone(post["image_url"])
+        self.assertEqual(self.client.get(post["image_url"]).data, PNG)
+        self.assertEqual(self.client.get("/api/drafts").get_json()["drafts"], [])
+        self.assertEqual(len(list(self.uploads.iterdir())), 1)  # same file, now owned by the post
+
+    def test_delete_draft_removes_upload(self):
+        draft = self.save_draft(image=(io.BytesIO(PNG), "a.png")).get_json()["draft"]
+        self.assertEqual(self.send("DELETE", f"/api/drafts/{draft['id']}").status_code, 200)
+        self.assertEqual(list(self.uploads.iterdir()), [])
+
+    def test_templates(self):
+        resp = self.client.post("/api/templates", json={"title": "Weekly", "text": "Week [n]: learned [x]"},
+                                headers={"X-CSRF-Token": self.token})
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        tid = resp.get_json()["template"]["id"]
+        self.assertEqual([t["title"] for t in self.client.get("/api/templates").get_json()["templates"]], ["Weekly"])
+        bad = self.client.post("/api/templates", json={"title": "", "text": "x"}, headers={"X-CSRF-Token": self.token})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.send("DELETE", f"/api/templates/{tid}").status_code, 200)
+        self.assertEqual(self.client.get("/api/templates").get_json()["templates"], [])
+
+    def test_template_and_draft_ids_dont_cross(self):
+        tid = self.client.post("/api/templates", json={"title": "T", "text": "x"},
+                               headers={"X-CSRF-Token": self.token}).get_json()["template"]["id"]
+        self.assertEqual(self.send("DELETE", f"/api/drafts/{tid}").status_code, 404)
+
+
+class PortfolioWebTests(WebAppTestBase):
+    def test_portfolio_tick_rejected_when_not_configured(self):
+        resp = self.create("x", portfolio="1")
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("PORTFOLIO_DIR", resp.get_json()["error"])
+
+    def test_portfolio_flag_stored_and_connections_rejected(self):
+        import dataclasses
+        site = self.tmp / "site"
+        site.mkdir()
+        self.app = create_app(dataclasses.replace(self.cfg, portfolio_dir=site))
+        self.client = self.app.test_client()
+        self.token = self.app.config["CSRF_TOKEN"]
+
+        bad = self.create("x", portfolio="1", visibility="CONNECTIONS")
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("Anyone", bad.get_json()["error"])
+
+        ok = self.create("x", portfolio="1")
+        self.assertEqual(ok.status_code, 201)
+        self.assertEqual(ok.get_json()["post"]["portfolio"], "want")
+        status = self.client.get("/api/status").get_json()["portfolio"]
+        self.assertEqual((status["enabled"], status["folder"]), (True, "site"))
+
+        pid = ok.get_json()["post"]["id"]
+        resp = self.client.post(f"/api/posts/{pid}/portfolio", json={"show": False},
+                                headers={"X-CSRF-Token": self.token})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.get_json()["post"]["portfolio"])
+
+    def test_status_reports_portfolio_disabled(self):
+        self.assertEqual(self.client.get("/api/status").get_json()["portfolio"], {"enabled": False})
+
+
 class StatusTests(WebAppTestBase):
     def test_not_logged_in(self):
         data = self.client.get("/api/status").get_json()

@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS posts (
 );
 CREATE INDEX IF NOT EXISTS idx_posts_status_publish_at ON posts (status, publish_at);
 
+CREATE TABLE IF NOT EXISTS snippets (               -- drafts and user templates; never published
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL CHECK (kind IN ('draft', 'template')),
+    title       TEXT,
+    text        TEXT NOT NULL DEFAULT '',
+    visibility  TEXT NOT NULL DEFAULT 'PUBLIC' CHECK (visibility IN ('PUBLIC', 'CONNECTIONS')),
+    image_path  TEXT,
+    alt_text    TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS auth (
     id                        INTEGER PRIMARY KEY CHECK (id = 1),
     access_token              TEXT NOT NULL,
@@ -75,6 +87,9 @@ class Post:
     created_at: datetime
     updated_at: datetime
     published_at: datetime | None
+    # Portfolio mirroring: None (off) | 'want' (add once published) | 'added' | 'remove'
+    portfolio: str | None = None
+    portfolio_error: str | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Post":
@@ -94,6 +109,31 @@ class Post:
             created_at=from_db(row["created_at"]),
             updated_at=from_db(row["updated_at"]),
             published_at=from_db(row["published_at"]),
+            portfolio=row["portfolio"],
+            portfolio_error=row["portfolio_error"],
+        )
+
+
+@dataclass(frozen=True)
+class Snippet:
+    id: int
+    kind: str
+    title: str | None
+    text: str
+    visibility: str
+    image_path: str | None
+    alt_text: str | None
+    created_at: datetime
+    updated_at: datetime
+    portfolio: bool = False
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "Snippet":
+        return cls(
+            id=row["id"], kind=row["kind"], title=row["title"], text=row["text"],
+            visibility=row["visibility"], image_path=row["image_path"], alt_text=row["alt_text"],
+            created_at=from_db(row["created_at"]), updated_at=from_db(row["updated_at"]),
+            portfolio=bool(row["portfolio"]),
         )
 
 
@@ -117,6 +157,24 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first release to existing databases."""
+        wanted = {
+            "posts": [("portfolio", "TEXT"), ("portfolio_error", "TEXT")],
+            "snippets": [("portfolio", "INTEGER NOT NULL DEFAULT 0")],
+        }
+        for table, cols in wanted.items():
+            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name in have:
+                    continue
+                try:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                except sqlite3.OperationalError as exc:  # another process just added it
+                    if "duplicate column" not in str(exc).lower():
+                        raise
 
     def close(self) -> None:
         self.conn.close()
@@ -130,15 +188,32 @@ class Store:
         visibility: str,
         image_path: str | None = None,
         alt_text: str | None = None,
+        portfolio: bool = False,
     ) -> int:
         now = to_db(utc_now())
         cur = self.conn.execute(
             """INSERT INTO posts (text, publish_at, visibility, image_path, alt_text,
-                                  status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)""",
-            (text, to_db(publish_at), visibility, image_path, alt_text, now, now),
+                                  status, created_at, updated_at, portfolio)
+               VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)""",
+            (text, to_db(publish_at), visibility, image_path, alt_text, now, now,
+             "want" if portfolio else None),
         )
         return int(cur.lastrowid)
+
+    def set_portfolio(self, post_id: int, state: str | None, error: str | None = None) -> None:
+        self.conn.execute(
+            "UPDATE posts SET portfolio = ?, portfolio_error = ?, updated_at = ? WHERE id = ?",
+            (state, error, to_db(utc_now()), post_id),
+        )
+
+    def portfolio_work(self) -> list[Post]:
+        """Published posts waiting to be added to the portfolio, and posts to take off it."""
+        rows = self.conn.execute(
+            """SELECT * FROM posts
+               WHERE (portfolio = 'want' AND status = 'published') OR portfolio = 'remove'
+               ORDER BY published_at, id"""
+        )
+        return [Post.from_row(r) for r in rows]
 
     def get_post(self, post_id: int) -> Post | None:
         row = self.conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
@@ -220,16 +295,18 @@ class Store:
         image_path: str | None,
         alt_text: str | None,
         image_changed: bool,
+        portfolio: bool = False,
     ) -> bool:
         """Edit a queued post. An edited post starts fresh (attempts reset). False if it
         is no longer queued, e.g. the publisher claimed it a moment ago."""
         cur = self.conn.execute(
             """UPDATE posts SET text = ?, publish_at = ?, visibility = ?, image_path = ?, alt_text = ?,
                                 image_urn = CASE WHEN ? THEN NULL ELSE image_urn END,
+                                portfolio = ?, portfolio_error = NULL,
                                 attempts = 0, next_attempt_at = NULL, last_error = NULL, updated_at = ?
                WHERE id = ? AND status = 'queued'""",
             (text, to_db(publish_at), visibility, image_path, alt_text,
-             1 if image_changed else 0, to_db(utc_now()), post_id),
+             1 if image_changed else 0, "want" if portfolio else None, to_db(utc_now()), post_id),
         )
         return cur.rowcount == 1
 
@@ -283,6 +360,61 @@ class Store:
                 ),
             )
         return ids
+
+    # --- drafts & templates -------------------------------------------------
+
+    def add_snippet(
+        self,
+        kind: str,
+        text: str,
+        title: str | None = None,
+        visibility: str = "PUBLIC",
+        image_path: str | None = None,
+        alt_text: str | None = None,
+        portfolio: bool = False,
+    ) -> int:
+        now = to_db(utc_now())
+        cur = self.conn.execute(
+            """INSERT INTO snippets (kind, title, text, visibility, image_path, alt_text, created_at, updated_at,
+                                     portfolio)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (kind, title, text, visibility, image_path, alt_text, now, now, 1 if portfolio else 0),
+        )
+        return int(cur.lastrowid)
+
+    def update_snippet(
+        self,
+        snippet_id: int,
+        text: str,
+        visibility: str,
+        image_path: str | None,
+        alt_text: str | None,
+        title: str | None = None,
+        portfolio: bool = False,
+    ) -> bool:
+        cur = self.conn.execute(
+            """UPDATE snippets SET text = ?, visibility = ?, image_path = ?, alt_text = ?,
+                                   title = COALESCE(?, title), portfolio = ?, updated_at = ?
+               WHERE id = ?""",
+            (text, visibility, image_path, alt_text, title, 1 if portfolio else 0, to_db(utc_now()), snippet_id),
+        )
+        return cur.rowcount == 1
+
+    def get_snippet(self, snippet_id: int, kind: str | None = None) -> Snippet | None:
+        row = self.conn.execute("SELECT * FROM snippets WHERE id = ?", (snippet_id,)).fetchone()
+        if not row or (kind and row["kind"] != kind):
+            return None
+        return Snippet.from_row(row)
+
+    def list_snippets(self, kind: str) -> list[Snippet]:
+        rows = self.conn.execute(
+            "SELECT * FROM snippets WHERE kind = ? ORDER BY updated_at DESC, id DESC", (kind,)
+        )
+        return [Snippet.from_row(r) for r in rows]
+
+    def delete_snippet(self, snippet_id: int) -> bool:
+        cur = self.conn.execute("DELETE FROM snippets WHERE id = ?", (snippet_id,))
+        return cur.rowcount == 1
 
     # --- auth ---------------------------------------------------------------
 

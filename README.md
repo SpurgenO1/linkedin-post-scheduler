@@ -209,6 +209,49 @@ after 15 minutes with a "check your feed" note rather than being retried.
   backslash-escaped automatically (`little_text.py`). This means `#hashtags` and `@names` are
   posted as literal text, not as LinkedIn hashtag or mention entities.
 
+### Show posts on your portfolio site (optional)
+If your portfolio is a static site in a git repo, the scheduler can add chosen posts to it
+automatically.
+
+1. Add `PORTFOLIO_DIR=C:\path\to\your-portfolio-repo` to `.env`. The other `PORTFOLIO_*`
+   options are listed in `.env.example`; use your GitHub "noreply" address for
+   `PORTFOLIO_COMMIT_EMAIL` if you don't want your real email in commits.
+2. Push the portfolio once yourself (`git push`), so your GitHub login is saved.
+3. When writing a post, tick **Also add to my portfolio**. Only posts visible to *Anyone*
+   can be ticked, and nothing happens until the post is live on LinkedIn.
+
+When a ticked post goes live, the app updates these files in the portfolio repo:
+
+| Path | Contents |
+|---|---|
+| `data/linkedin-updates.json` | the list of updates, newest first (`date`, `text`, `url`, `image`, `alt`) |
+| `data/linkedin-updates.js` | the same data as `window.LINKEDIN_UPDATES = {...}`; load it with a `<script>` tag |
+| `assets/updates/` | copies of the posts' images |
+
+It then commits **only those paths** (other work in the repo is left alone) and pushes, which
+also pushes any other commits waiting on that branch. Your host (GitHub Pages, Netlify,
+Vercel…) redeploys from there. You can add or remove a published post later from its details
+panel. Deleting a post from LinkedIn through the app also takes it off the portfolio.
+
+You render the data however your site looks. A minimal example:
+
+```html
+<section id="updates"></section>
+<script src="data/linkedin-updates.js"></script>
+<script>
+  for (const u of (window.LINKEDIN_UPDATES || {}).updates || []) {
+    const card = document.createElement('article');
+    card.innerHTML = '<p></p><a target="_blank" rel="noopener">Read on LinkedIn</a>';
+    card.querySelector('p').textContent = u.text;
+    card.querySelector('a').href = u.url;
+    document.getElementById('updates').append(card);
+  }
+</script>
+```
+
+If a push fails (no internet, or GitHub has newer commits), the update stays committed
+locally. The app retries every few minutes and shows the problem in the sidebar.
+
 ### Images
 `--image` accepts `.jpg`, `.jpeg`, `.png` and `.gif`. The file is checked when you `add`, but
 it's read at publish time, so don't move it. Upload is `initializeUpload`, then a `PUT` of the
@@ -233,6 +276,7 @@ linkedin_scheduler/
   worker.py       publish-due logic, retry policy, poll loop
   cli.py          argparse commands
   web.py          local Flask app (JSON API + background publisher + login)
+  portfolio.py    optional: mirror chosen posts into a static portfolio repo, commit, push
   templates/      index.html
   static/         app.js, app.css (no external libraries; works offline)
   timeutil.py     --at parsing, UTC storage format
