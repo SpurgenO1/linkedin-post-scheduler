@@ -18,8 +18,9 @@ import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
+import json
 
-from flask import Flask, abort, g, jsonify, render_template, request, send_file
+from flask import Flask, Response, abort, g, jsonify, render_template, request, send_file, send_from_directory
 from werkzeug.datastructures import FileStorage
 
 from . import auth, portfolio
@@ -42,6 +43,46 @@ _IMAGE_SIGNATURES = (
 )
 _ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 AUTH_BACKOFF_SECONDS = 300
+PREVIEW_TTL = timedelta(hours=1)
+PREVIEW_IMAGE_PATH = "__ps__/preview-image"
+
+# Injected into the portfolio's index.html only when it is served as a preview:
+# marks not-yet-live cards and scrolls to the updates section. Never written to disk.
+_SITE_PREVIEW_HELPER = """
+<!-- added by linkedin-scheduler's preview; not part of your site -->
+<style>
+.ps-preview-card{outline:3px dashed #e8590c!important;outline-offset:8px}
+.ps-preview-tag{position:absolute;top:-13px;right:14px;z-index:5;padding:5px 10px;border-radius:999px;
+background:#e8590c;color:#fff;font:600 12px/1 system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:.02em}
+</style>
+<script>
+(function () {
+  var data = window.LINKEDIN_UPDATES || {};
+  var items = (data.updates || []).filter(function (u) { return u && u.text && u.url; });
+  function mark() {
+    var cards = document.querySelectorAll('#updates-list .update');
+    for (var i = 0; i < cards.length; i++) {
+      var u = items[i];
+      if (!u || !u.preview || cards[i].classList.contains('ps-preview-card')) continue;
+      cards[i].classList.add('ps-preview-card');
+      var tag = document.createElement('span');
+      tag.className = 'ps-preview-tag';
+      tag.textContent = u.preview === 'scheduled' ? 'scheduled \\u00b7 not live yet' : 'preview \\u00b7 not posted';
+      cards[i].appendChild(tag);
+    }
+  }
+  mark();
+  var list = document.getElementById('updates-list');
+  if (list && window.MutationObserver) new MutationObserver(mark).observe(list, { childList: true });
+  var section = document.getElementById('updates');
+  var visible = !!(section && !section.hidden);
+  window.addEventListener('load', function () {
+    if (visible && location.hash === '#updates') setTimeout(function () { section.scrollIntoView(); }, 60);
+    try { parent.postMessage({ type: 'ps-site', updatesVisible: visible, count: items.length }, '*'); } catch (e) {}
+  });
+})();
+</script>
+"""
 
 
 class WebError(Exception):
@@ -96,8 +137,11 @@ def snippet_json(s: Snippet) -> dict[str, Any]:
 
 # --- uploads ----------------------------------------------------------------
 
-def save_upload(file: FileStorage | None, uploads_dir: Path) -> str | None:
-    """Validate by content (not filename) and store under uploads/ with a random name."""
+_IMAGE_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".gif": "image/gif"}
+
+
+def read_image_upload(file: FileStorage | None) -> tuple[bytes, str] | None:
+    """Return (bytes, extension) for a valid PNG/JPG/GIF upload, checked by content."""
     if file is None or not file.filename:
         return None
     data = file.read(MAX_UPLOAD_BYTES + 1)
@@ -111,6 +155,15 @@ def save_upload(file: FileStorage | None, uploads_dir: Path) -> str | None:
             "Image must be a PNG, JPG or GIF. Certificate as a PDF? Screenshot it "
             "(Win + Shift + S) and paste it in."
         )
+    return data, ext
+
+
+def save_upload(file: FileStorage | None, uploads_dir: Path) -> str | None:
+    """Validate by content (not filename) and store under uploads/ with a random name."""
+    upload = read_image_upload(file)
+    if upload is None:
+        return None
+    data, ext = upload
     uploads_dir.mkdir(parents=True, exist_ok=True)
     path = uploads_dir / f"{uuid.uuid4().hex}{ext}"
     path.write_bytes(data)
@@ -633,6 +686,117 @@ def create_app(cfg: Config, publisher: BackgroundPublisher | None = None) -> Fla
         get_snippet_or_404(template_id, "template")
         store().delete_snippet(template_id)
         return jsonify(ok=True)
+
+    # --- portfolio website preview ---
+    # The real site is served from PORTFOLIO_DIR under /site/<mode>/, with its
+    # data/linkedin-updates.js swapped for a generated one per mode:
+    #   live       exactly what's in the repo
+    #   scheduled  + scheduled posts ticked for the portfolio
+    #   <token>    + one draft from the editor (kept in memory for an hour)
+
+    previews: dict[str, dict[str, Any]] = {}
+    previews_lock = threading.Lock()
+
+    def require_portfolio_dir() -> Path:
+        if cfg.portfolio_dir is None or not cfg.portfolio_dir.is_dir():
+            raise WebError("Portfolio isn't set up. Add PORTFOLIO_DIR to .env and restart the app.", 404)
+        return cfg.portfolio_dir
+
+    def remember_preview(entry: dict[str, Any], image: tuple[bytes, str] | None) -> str:
+        token = secrets.token_urlsafe(12)
+        now = utc_now()
+        with previews_lock:
+            for old in [t for t, v in previews.items() if now - v["created"] > PREVIEW_TTL]:
+                del previews[old]
+            while len(previews) >= 10:
+                del previews[min(previews, key=lambda t: previews[t]["created"])]
+            previews[token] = {"entry": entry, "image": image, "created": now}
+        return token
+
+    @app.post("/api/portfolio/preview")
+    def create_site_preview():
+        require_portfolio_dir()
+        text = request.form.get("text", "").replace("\r\n", "\n").strip()
+        try:
+            validate_post_text(text)
+        except ValueError as exc:
+            raise WebError(str(exc)) from None
+        when = request.form.get("when", "").strip()
+        try:
+            publish_at = parse_when(when) if when and when != "now" else utc_now()
+        except ValueError:
+            publish_at = utc_now()
+        image = read_image_upload(request.files.get("image"))
+        alt = request.form.get("alt_text", "").strip() or None
+        entry = {
+            "id": "preview", "urn": "preview", "url": "https://www.linkedin.com/feed/",
+            "date": _iso(publish_at), "text": text,
+            "image": PREVIEW_IMAGE_PATH if image else None, "alt": alt if image else None,
+            "preview": "draft",
+        }
+        token = remember_preview(entry, image)
+        return jsonify(token=token, path=f"/site/{token}/"), 201
+
+    def site_updates_js(mode: str, preview: dict[str, Any] | None) -> Response:
+        try:
+            entries = portfolio.Portfolio(cfg.portfolio_dir).load()
+        except portfolio.PortfolioError:
+            entries = []
+        if mode == "scheduled":
+            for p in store().list_posts():
+                if p.portfolio == "want" and p.status in ("queued", "publishing") and p.visibility == "PUBLIC":
+                    entries.append({
+                        "id": f"scheduled-{p.id}", "urn": f"scheduled-{p.id}",
+                        "url": "https://www.linkedin.com/feed/", "date": _iso(p.publish_at), "text": p.text,
+                        "image": f"__ps__/post/{p.id}" if p.image_path else None,
+                        "alt": p.alt_text if p.image_path else None, "preview": "scheduled",
+                    })
+        if preview:
+            entries.append(dict(preview["entry"]))
+        entries.sort(key=lambda e: e.get("date") or "", reverse=True)
+        payload = {"generated_by": "linkedin-scheduler preview", "updates": entries}
+        body = f"window.LINKEDIN_UPDATES = {json.dumps(payload, ensure_ascii=False)};\n"
+        return Response(body, mimetype="text/javascript", headers={"Cache-Control": "no-store"})
+
+    def site_index(root: Path) -> Response:
+        index = root / "index.html"
+        if not index.is_file():
+            abort(404)
+        html = index.read_text(encoding="utf-8", errors="replace")
+        at = html.lower().rfind("</body>")
+        html = html[:at] + _SITE_PREVIEW_HELPER + html[at:] if at != -1 else html + _SITE_PREVIEW_HELPER
+        return Response(html, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/site/<mode>/")
+    @app.get("/site/<mode>/<path:subpath>")
+    def portfolio_site(mode: str, subpath: str = ""):
+        root = require_portfolio_dir()
+        preview = None
+        if mode not in ("live", "scheduled"):
+            with previews_lock:
+                preview = previews.get(mode)
+            if preview is None:
+                abort(404)
+        if not subpath or subpath.endswith("/"):
+            subpath += "index.html"
+        if any(part.startswith(".") for part in subpath.replace("\\", "/").split("/")):
+            abort(404)  # never serve .git, .env and friends
+        if subpath == "data/linkedin-updates.js":
+            return site_updates_js(mode, preview)
+        if subpath == PREVIEW_IMAGE_PATH:
+            if not preview or not preview["image"]:
+                abort(404)
+            data, ext = preview["image"]
+            return Response(data, mimetype=_IMAGE_MIME[ext], headers={"Cache-Control": "no-store"})
+        if subpath.startswith("__ps__/post/"):
+            post_id = subpath.rsplit("/", 1)[-1]
+            post = store().get_post(int(post_id)) if post_id.isdigit() else None
+            if not post or not post.image_path or not Path(post.image_path).is_file():
+                abort(404)
+            return send_file(post.image_path, max_age=0)
+        if subpath == "index.html":
+            return site_index(root)
+        return send_from_directory(root, subpath, max_age=0)
 
     return app
 

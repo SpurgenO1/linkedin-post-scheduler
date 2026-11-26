@@ -71,6 +71,7 @@
       <button class="nav-item" data-view="posts"><svg class="icon"><use href="#i-list"/></svg><span>Posts</span><em class="nav-count" id="nav-count-posts"></em></button>
       <button class="nav-item" data-view="drafts"><svg class="icon"><use href="#i-draft"/></svg><span>Drafts</span><em class="nav-count" id="nav-count-drafts"></em></button>
       <button class="nav-item" data-view="templates"><svg class="icon"><use href="#i-template"/></svg><span>Templates</span></button>
+      <button class="nav-item" data-view="portfolio" id="nav-portfolio" hidden><svg class="icon"><use href="#i-briefcase"/></svg><span>Portfolio</span></button>
     </nav>
 
     <div class="sidebar-foot">
@@ -214,6 +215,7 @@
           <div class="when-summary" id="when-summary"></div>
 
           <div class="form-actions">
+            <button type="button" class="btn ghost" id="site-preview-btn" hidden title="See this post as a card on your portfolio website"><svg class="icon"><use href="#i-briefcase"/></svg>Preview on portfolio</button>
             <button type="button" class="btn ghost" id="save-draft-btn"><svg class="icon"><use href="#i-save"/></svg>Save draft</button>
             <button type="button" class="btn primary lg" id="submit-btn"><svg class="icon"><use href="#i-send"/></svg><span id="submit-label">Schedule</span></button>
           </div>
@@ -302,6 +304,35 @@
     <!-- ===================== DRAFTS ===================== -->
     <section class="view" id="view-drafts" hidden>
       <div class="cards-grid" id="drafts-grid"></div>
+    </section>
+
+    <!-- ===================== PORTFOLIO PREVIEW ===================== -->
+    <section class="view" id="view-portfolio" hidden>
+      <div class="card site-card">
+        <div class="site-toolbar">
+          <div class="segmented" role="radiogroup" aria-label="What to show">
+            <label><input type="radio" name="site-mode" value="live" checked><span>As it is now</span></label>
+            <label><input type="radio" name="site-mode" value="scheduled"><span>+ Scheduled posts</span></label>
+            <label id="site-draft-option" hidden><input type="radio" name="site-mode" value="draft"><span>+ My draft</span></label>
+          </div>
+          <div class="site-actions">
+            <div class="segmented sm" role="radiogroup" aria-label="Screen size">
+              <label><input type="radio" name="site-device" value="desktop" checked><span><svg class="icon"><use href="#i-monitor"/></svg>Desktop</span></label>
+              <label><input type="radio" name="site-device" value="tablet"><span><svg class="icon"><use href="#i-template"/></svg>Tablet</span></label>
+              <label><input type="radio" name="site-device" value="mobile"><span><svg class="icon"><use href="#i-phone"/></svg>Phone</span></label>
+            </div>
+            <button class="icon-btn" id="site-reload" title="Reload preview" aria-label="Reload preview"><svg class="icon"><use href="#i-refresh"/></svg></button>
+            <a class="btn ghost sm" id="site-open" href="#" target="_blank" rel="noopener"><svg class="icon"><use href="#i-external"/></svg>Open in new tab</a>
+          </div>
+        </div>
+        <div class="site-note" id="site-note"></div>
+        <div class="site-stage">
+          <div class="site-frame" id="site-frame">
+            <div class="site-bar" aria-hidden="true"><i></i><i></i><i></i><span id="site-url">your portfolio</span></div>
+            <iframe id="site-iframe" title="Your portfolio website (preview)"></iframe>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- ===================== TEMPLATES ===================== -->

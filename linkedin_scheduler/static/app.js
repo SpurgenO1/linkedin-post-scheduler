@@ -18,6 +18,7 @@
     posts: ['Posts', 'Scheduled, published, and everything in between.'],
     drafts: ['Drafts', 'Ideas you saved for later.'],
     templates: ['Templates', 'Start fast with a ready-made structure.'],
+    portfolio: ['Portfolio', 'Your portfolio website, the way visitors will see it.'],
   };
 
   const EMOJI = ['🎉', '🚀', '✅', '🎓', '📜', '🏆', '💡', '🔥', '🙏', '👏', '🙌', '🤝', '💼', '📈', '🎯', '✨',
@@ -65,7 +66,9 @@
     dzImg: $('.dz-preview img'), replaceImage: $('#replace-image'), removeImage: $('#remove-image'),
     altWrap: $('#alt-wrap'), alt: $('#alt'), when: $('#when'), chips: $$('.chip[data-when]'),
     portfolioRow: $('#portfolio-row'), portfolioCheck: $('#portfolio-check'), portfolioHint: $('#portfolio-hint'),
-    portfolioCard: $('#portfolio-card'),
+    portfolioCard: $('#portfolio-card'), navPortfolio: $('#nav-portfolio'), sitePreviewBtn: $('#site-preview-btn'),
+    siteIframe: $('#site-iframe'), siteFrame: $('#site-frame'), siteNote: $('#site-note'), siteUrl: $('#site-url'),
+    siteOpen: $('#site-open'), siteReload: $('#site-reload'), siteDraftOption: $('#site-draft-option'),
     whenSummary: $('#when-summary'), saveDraftBtn: $('#save-draft-btn'), submitBtn: $('#submit-btn'),
     submitLabel: $('#submit-label'),
     preview: $('#preview'), pvAvatar: $('#pv-avatar'), pvName: $('#pv-name'), pvMeta: $('#pv-meta'),
@@ -88,6 +91,7 @@
     imageFile: null, imageUrl: null, imageRemoved: false, objectUrl: null,
     whenNow: false, device: 'desktop', expanded: false,
     drawerId: null, loginWatch: null,
+    site: { mode: 'live', device: 'desktop', draftPath: null, info: null, loaded: null },
   };
 
   // =====================================================================
@@ -277,6 +281,7 @@
     if (view === 'calendar') renderCalendar();
     if (view === 'drafts') { renderDrafts(); loadDrafts(); }
     if (view === 'templates') { renderTemplates(); loadTemplates(); }
+    if (view === 'portfolio') loadSite();
     window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
   }
   els.navItems.forEach((n) => n.addEventListener('click', () => showView(n.dataset.view)));
@@ -1242,9 +1247,107 @@
     } catch (err) { toast(err.message, 'error'); }
   }
 
+  // =====================================================================
+  // portfolio website preview
+  // =====================================================================
+  // The site is loaded from the *other* loopback name (localhost <-> 127.0.0.1) so it
+  // runs as a separate origin: its scripts, theme setting and storage can't touch this app.
+  const SITE_BASE = `${location.protocol}//${location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'}:${location.port}`;
+
+  function sitePath(mode) {
+    if (mode === 'draft' && state.site.draftPath) return state.site.draftPath;
+    return mode === 'scheduled' ? '/site/scheduled/' : '/site/live/';
+  }
+
+  function loadSite(force = false) {
+    const mode = state.site.mode === 'draft' && !state.site.draftPath ? 'live' : state.site.mode;
+    const path = sitePath(mode);
+    if (!force && state.site.loaded === path) { renderSiteNote(); return; }
+    state.site.loaded = path;
+    state.site.info = null;
+    els.siteIframe.src = `${SITE_BASE}${path}?r=${Date.now()}#updates`;
+    els.siteOpen.href = `${SITE_BASE}${path}#updates`;
+    const pf = state.status && state.status.portfolio;
+    els.siteUrl.textContent = `${pf && pf.folder ? pf.folder : 'portfolio'} · local preview${mode === 'live' ? '' : mode === 'draft' ? ' + your draft' : ' + scheduled posts'}`;
+    renderSiteNote();
+  }
+
+  function renderSiteNote() {
+    const pf = (state.status && state.status.portfolio) || {};
+    const info = state.site.info;
+    const mode = state.site.mode;
+    let iconName = 'briefcase';
+    let text;
+    if (mode === 'draft') {
+      text = 'Your post from the editor is shown as a card at the top of “Lately” (dashed outline). Nothing is saved, published or pushed.';
+      iconName = 'compose';
+    } else if (mode === 'scheduled') {
+      text = 'Adds the scheduled posts you ticked for the portfolio, as they will look once published (dashed outline = not live yet).';
+      iconName = 'clock';
+    } else {
+      text = `Your local portfolio folder${pf.folder ? ` (${pf.folder})` : ''}, exactly what visitors will see after the next push.`;
+      if (pf.unpushed) text += ` ${plural(pf.unpushed, 'change')} not on GitHub yet.`;
+    }
+    const children = [icon(iconName), h('span', { class: 'grow' }, text)];
+    const warn = info && !info.updatesVisible;
+    if (warn) {
+      children.push(h('span', {}, 'The “Lately” section is hidden because it has no updates yet.'));
+      children.push(h('button', { class: 'btn sm primary', onclick: () => { showView('compose'); els.text.focus(); } }, icon('compose'), 'Write one and preview it'));
+    } else if (mode === 'draft') {
+      children.push(h('button', { class: 'btn sm ghost', onclick: () => { showView('compose'); els.text.focus(); } }, icon('left'), 'Back to the editor'));
+    }
+    els.siteNote.className = `site-note${warn ? ' warn' : ''}`;
+    els.siteNote.replaceChildren(...children);
+  }
+
+  async function previewOnPortfolio() {
+    const text = els.text.value.trim();
+    if (!text) { toast('Write something first, then preview it on your portfolio.', 'error'); els.text.focus(); return; }
+    if (text.length > MAX) { toast(`The post is over ${MAX.toLocaleString()} characters.`, 'error'); return; }
+    const fd = new FormData();
+    fd.append('text', els.text.value);
+    fd.append('when', state.whenNow ? 'now' : els.when.value);
+    fd.append('visibility', visibility());
+    try {
+      let file = state.imageFile;
+      if (!file && state.imageUrl && !state.imageRemoved) file = await imageUrlToFile(state.imageUrl, 'preview');
+      if (file) { fd.append('image', file, file.name || 'image.png'); fd.append('alt_text', els.alt.value); }
+      const res = await api('POST', '/api/portfolio/preview', fd);
+      state.site.draftPath = res.path;
+      els.siteDraftOption.hidden = false;
+      setSiteMode('draft');
+      showView('portfolio');
+      loadSite(true);
+      if (visibility() !== 'PUBLIC') toast('Heads up: Connections-only posts can’t actually go on your portfolio.', 'error');
+    } catch (err) { toast(err.message, 'error'); }
+  }
+
+  function setSiteMode(mode) {
+    state.site.mode = mode;
+    const radio = $(`input[name="site-mode"][value="${mode}"]`);
+    if (radio) radio.checked = true;
+  }
+
+  $$('input[name="site-mode"]').forEach((r) => r.addEventListener('change', () => { state.site.mode = r.value; loadSite(true); }));
+  $$('input[name="site-device"]').forEach((r) => r.addEventListener('change', () => {
+    state.site.device = r.value;
+    els.siteFrame.className = `site-frame ${r.value === 'desktop' ? '' : r.value}`.trim();
+  }));
+  els.siteReload.addEventListener('click', () => loadSite(true));
+  els.sitePreviewBtn.addEventListener('click', previewOnPortfolio);
+  window.addEventListener('message', (e) => {
+    if (e.origin !== SITE_BASE || !e.data || e.data.type !== 'ps-site') return;
+    state.site.info = { updatesVisible: !!e.data.updatesVisible, count: Number(e.data.count) || 0 };
+    renderSiteNote();
+  });
+
   function renderPortfolioCard(pf) {
-    els.portfolioCard.hidden = !(pf && pf.enabled);
-    if (!pf || !pf.enabled) return;
+    const enabled = !!(pf && pf.enabled);
+    els.portfolioCard.hidden = !enabled;
+    els.navPortfolio.hidden = !enabled;
+    els.sitePreviewBtn.hidden = !enabled;
+    if (!enabled && state.view === 'portfolio') showView('compose');
+    if (!enabled) return;
     const title = $('.status-title', els.portfolioCard);
     const sub = $('.status-sub', els.portfolioCard);
     title.textContent = `Portfolio · ${pf.folder}`;

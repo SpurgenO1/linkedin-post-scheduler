@@ -327,6 +327,82 @@ class PortfolioWebTests(WebAppTestBase):
         self.assertEqual(self.client.get("/api/status").get_json()["portfolio"], {"enabled": False})
 
 
+class PortfolioSitePreviewTests(WebAppTestBase):
+    def setUp(self):
+        super().setUp()
+        import dataclasses
+        import json as _json
+        self.site = self.tmp / "site"
+        (self.site / "css").mkdir(parents=True)
+        (self.site / "data").mkdir()
+        (self.site / ".git").mkdir()
+        (self.site / ".git" / "config").write_text("[remote] secret", encoding="utf-8")
+        (self.site / ".env").write_text("TOKEN=secret", encoding="utf-8")
+        (self.site / "index.html").write_text(
+            '<html><body><section id="updates" hidden></section>'
+            '<script src="data/linkedin-updates.js"></script></body></html>', encoding="utf-8")
+        (self.site / "css" / "style.css").write_text("body{}", encoding="utf-8")
+        (self.site / "data" / "linkedin-updates.json").write_text(_json.dumps({"updates": [
+            {"urn": "urn:li:share:1", "url": "https://x/", "date": "2026-01-01T00:00:00Z", "text": "Old live post"}]}),
+            encoding="utf-8")
+        self.cfg = dataclasses.replace(self.cfg, portfolio_dir=self.site)
+        self.app = create_app(self.cfg)
+        self.client = self.app.test_client()
+        self.token = self.app.config["CSRF_TOKEN"]
+
+    def updates(self, mode):
+        import json as _json
+        body = self.client.get(f"/site/{mode}/data/linkedin-updates.js").get_data(as_text=True)
+        return _json.loads(body[len("window.LINKEDIN_UPDATES = "):].rstrip().rstrip(";"))["updates"]
+
+    def test_serves_site_with_preview_helper(self):
+        page = self.client.get("/site/live/")
+        self.assertEqual(page.status_code, 200)
+        html = page.get_data(as_text=True)
+        self.assertIn("added by linkedin-scheduler's preview", html)
+        self.assertLess(html.index("ps-preview-tag"), html.index("</body>"))
+        self.assertEqual(self.client.get("/site/live/css/style.css").get_data(as_text=True), "body{}")
+        self.assertNotIn("linkedin-scheduler", (self.site / "index.html").read_text(encoding="utf-8"))
+
+    def test_hidden_files_and_traversal_blocked(self):
+        for path in ("/site/live/.git/config", "/site/live/.env", "/site/live/css/../.env",
+                     "/site/live/..%2f..%2fREADME.md", "/site/live/%2e%2e/test.db"):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_live_mode_is_repo_data(self):
+        self.assertEqual([u["text"] for u in self.updates("live")], ["Old live post"])
+
+    def test_scheduled_mode_adds_ticked_scheduled_posts(self):
+        self.create("Coming soon", portfolio="1", when=local_in(5))
+        self.create("Not ticked", when=local_in(6))
+        updates = self.updates("scheduled")
+        self.assertEqual([u["text"] for u in updates], ["Coming soon", "Old live post"])
+        self.assertEqual(updates[0]["preview"], "scheduled")
+
+    def test_draft_preview_with_image(self):
+        resp = self.send("POST", "/api/portfolio/preview",
+                         {"text": "My draft", "when": local_in(1), "visibility": "PUBLIC",
+                          "image": (io.BytesIO(PNG), "c.png"), "alt_text": "cert"})
+        self.assertEqual(resp.status_code, 201, resp.get_json())
+        path = resp.get_json()["path"]
+        mode = path.strip("/").split("/")[1]
+        updates = self.updates(mode)
+        self.assertEqual(updates[0]["text"], "My draft")
+        self.assertEqual(updates[0]["preview"], "draft")
+        self.assertEqual(self.client.get(f"{path}{updates[0]['image']}").data, PNG)
+        with _Closing(self.store()) as s:
+            self.assertEqual(s.list_posts(), [])  # previewing never queues anything
+        self.assertEqual(list(self.site.glob("data/*")), [self.site / "data" / "linkedin-updates.json"])
+
+    def test_unknown_preview_token_404(self):
+        self.assertEqual(self.client.get("/site/nope/").status_code, 404)
+
+    def test_preview_needs_csrf(self):
+        resp = self.send("POST", "/api/portfolio/preview", {"text": "x"}, headers={})
+        self.assertEqual(resp.status_code, 403)
+
+
 class StatusTests(WebAppTestBase):
     def test_not_logged_in(self):
         data = self.client.get("/api/status").get_json()

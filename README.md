@@ -233,6 +233,14 @@ also pushes any other commits waiting on that branch. Your host (GitHub Pages, N
 Vercel…) redeploys from there. You can add or remove a published post later from its details
 panel. Deleting a post from LinkedIn through the app also takes it off the portfolio.
 
+**Preview your website.** The web app gets a **Portfolio** section that shows your actual
+site (served from `PORTFOLIO_DIR`) at desktop, tablet or phone width. You can show it as it is
+now, with your scheduled posts added, or with the post you're writing added (use the
+**Preview on portfolio** button in the editor). Previews are built in memory: nothing is
+written to the portfolio folder, saved or published. Cards that aren't live get a dashed
+outline. The site runs on a separate origin from the app (`localhost` and `127.0.0.1`), so its
+scripts can't reach the scheduler.
+
 You render the data however your site looks. A minimal example:
 
 ```html
