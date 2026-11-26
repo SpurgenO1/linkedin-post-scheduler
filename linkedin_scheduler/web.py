@@ -60,7 +60,7 @@ background:#e8590c;color:#fff;font:600 12px/1 system-ui,-apple-system,"Segoe UI"
   var data = window.LINKEDIN_UPDATES || {};
   var items = (data.updates || []).filter(function (u) { return u && u.text && u.url; });
   function mark() {
-    var cards = document.querySelectorAll('#updates-list .update');
+    var cards = document.querySelectorAll('#updates-list > article');
     for (var i = 0; i < cards.length; i++) {
       var u = items[i];
       if (!u || !u.preview || cards[i].classList.contains('ps-preview-card')) continue;
